@@ -22,8 +22,8 @@ type QuotaService interface {
 	EnforceFundingTarget(ctx context.Context, userID uint) error
 
 	// ConnectQuotaCheck performs a predictive quota check for the Connect UI.
-	// It estimates the user's next-interval upload and download usage based on
-	// a physical bandwidth ceiling and Sia erasure coding overhead, then
+	// It estimates the user's next-interval upload and download usage from the
+	// plan's sustained bandwidth, clamps it to the smallest remaining quota, and
 	// verifies those bytes are within the user's quota limits.
 	ConnectQuotaCheck(ctx context.Context, userID uint) (*ConnectQuotaResult, error)
 }

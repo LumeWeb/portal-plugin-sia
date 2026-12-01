@@ -47,6 +47,18 @@ func (m *mockConfigManager) ResolveEffectiveLimits(ctx context.Context, userID u
 	return nil, args.Error(1)
 }
 
+func (m *mockConfigManager) ResolveEffectiveLimitsBatch(ctx context.Context, userIDs []uint) (map[uint]*quotaCore.EffectiveLimits, error) {
+	return nil, nil
+}
+
+func (m *mockConfigManager) ResolveEffectiveLimitsBatchReadOnly(ctx context.Context, userIDs []uint) (map[uint]*quotaCore.EffectiveLimits, error) {
+	return nil, nil
+}
+
+func (m *mockConfigManager) GetExcludedFromHealthReports(ctx context.Context, userIDs []uint) (map[uint]bool, error) {
+	return nil, nil
+}
+
 func (m *mockConfigManager) GetUserQuotaConfig(ctx context.Context, userID uint) (*quotaCore.UserQuotaConfig, error) {
 	return nil, nil
 }
@@ -61,6 +73,20 @@ func (m *mockConfigManager) GetUserAllowanceGrants(ctx context.Context, userID u
 
 func (m *mockConfigManager) GetUserAllowanceGrantsByType(ctx context.Context, userID uint, grantType quotaCore.GrantType) ([]*quotaCore.AllowanceGrant, error) {
 	return nil, nil
+}
+
+const testBandwidthBytesPerSec = 125_000_000
+
+func newTestConfigManager(userID uint, storageLimitBytes uint64) *mockConfigManager {
+	cm := &mockConfigManager{}
+	cm.On("ResolveEffectiveLimits", mock.Anything, userID).Return(&quotaCore.EffectiveLimits{
+		BandwidthBytesPerSec:  testBandwidthBytesPerSec,
+		HasStorageLimitConfig: true,
+		StorageLimitConfig: &quotaCore.Limit{
+			Bytes: storageLimitBytes,
+		},
+	}, nil)
+	return cm
 }
 
 func baseQuotaTestOptions() coreTesting.TestContextBuilderOption {
@@ -137,6 +163,31 @@ func TestProvisionAccount_Success(t *testing.T) {
 		err := quotaSvc.ProvisionAccount(context.Background(), 1)
 
 		require.NoError(tb, err)
+	}, opts)
+}
+
+func TestProvisionAccount_UsesPlanBandwidth(t *testing.T) {
+	opts, mockAdmin, mockQuotaSvc := quotaTestOptionsWithMockAdminAndQuotaCoreHandle(t)
+
+	userID := uint(2)
+	expectedFundTargetBytes := internal.BandwidthBytesPerInterval(testBandwidthBytesPerSec)
+
+	mockQuotaSvc.EXPECT().GetConfigManager().Return(newTestConfigManager(userID, 120*1<<30)).Once()
+
+	mockAdmin.EXPECT().PutQuota(mock.Anything, "user-2", mock.MatchedBy(func(req accounts.PutQuotaRequest) bool {
+		return req.FundTargetBytes != nil && *req.FundTargetBytes == expectedFundTargetBytes
+	})).Return(nil).Once()
+	mockAdmin.EXPECT().AddAppConnectKey(mock.Anything, mock.AnythingOfType("accounts.AppConnectKeyRequest")).Return(accounts.ConnectKey{
+		Key: "test-connect-key",
+	}, nil).Once()
+
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		mockUserSvc := core.GetService[*coreTesting.MockUserService](ctx, core.USER_SERVICE)
+		mockUserSvc.EXPECT().IsAccountVerified(mock.Anything, userID).Return(true, nil).Maybe()
+
+		quotaSvc := core.GetService[pluginCore.QuotaService](ctx, pluginCore.QUOTA_SERVICE)
+		quotaSvc.(*QuotaService).activeContractCount.Store(1)
+		require.NoError(tb, quotaSvc.ProvisionAccount(context.Background(), userID))
 	}, opts)
 }
 
@@ -276,16 +327,11 @@ func TestEnforceFundingTarget_AppliesCalculateFundTargetBytes(t *testing.T) {
 	userID := uint(200)
 	quotaKey := "user-200"
 	storageLimitBytes := uint64(120 * 1 << 30) // 120 GiB
-	expectedFundTargetBytes := internal.CalculateFundTargetBytes(1)
+	expectedUserTargetBytes := internal.BandwidthBytesPerInterval(testBandwidthBytesPerSec)
+	expectedFundTargetBytes := internal.CalculateFundTargetBytes(1, expectedUserTargetBytes)
 
 	// mock config manager returns limits with a known storage config
-	mockCM := &mockConfigManager{}
-	mockCM.On("ResolveEffectiveLimits", mock.Anything, userID).Return(&quotaCore.EffectiveLimits{
-		HasStorageLimitConfig: true,
-		StorageLimitConfig: &quotaCore.Limit{
-			Bytes: storageLimitBytes,
-		},
-	}, nil)
+	mockCM := newTestConfigManager(userID, storageLimitBytes)
 
 	mockQuotaSvc.EXPECT().GetConfigManager().Return(mockCM).Maybe()
 	mockQuotaSvc.EXPECT().CheckStorageQuota(mock.Anything, mock.Anything, mock.Anything).Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
@@ -362,6 +408,7 @@ func TestConnectQuotaCheck_UploadQuotaExceeded(t *testing.T) {
 		require.NoError(tb, err)
 
 		mockQS := core.GetService[*quotaCore.MockQuotaService](ctx, quotaCore.QUOTA_SERVICE)
+		mockQS.EXPECT().GetConfigManager().Return(newTestConfigManager(1, 120*1<<30)).Once()
 		mockQS.EXPECT().CheckUploadQuota(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("uint64"), mock.Anything).Return(quotaCore.QuotaCheckResult{
 			Allowed: false,
 		}, nil).Maybe()
@@ -390,6 +437,7 @@ func TestConnectQuotaCheck_DownloadQuotaExceeded(t *testing.T) {
 		require.NoError(tb, err)
 
 		mockQS := core.GetService[*quotaCore.MockQuotaService](ctx, quotaCore.QUOTA_SERVICE)
+		mockQS.EXPECT().GetConfigManager().Return(newTestConfigManager(1, 120*1<<30)).Once()
 		mockQS.EXPECT().CheckUploadQuota(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("uint64"), mock.Anything).Return(quotaCore.QuotaCheckResult{
 			Allowed: true,
 		}, nil).Maybe()
@@ -406,7 +454,7 @@ func TestConnectQuotaCheck_DownloadQuotaExceeded(t *testing.T) {
 }
 
 func TestConnectQuotaCheck_Success(t *testing.T) {
-	opts, _ := quotaTestOptionsWithMockAdmin(t)
+	opts, _ := quotaTestOptionsWithMockAdminAndQuotaCore(t)
 
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		account := &siaDB.SiaAccount{
@@ -416,6 +464,15 @@ func TestConnectQuotaCheck_Success(t *testing.T) {
 		}
 		err := ctx.DB().Create(account).Error
 		require.NoError(tb, err)
+
+		mockQS := core.GetService[*quotaCore.MockQuotaService](ctx, quotaCore.QUOTA_SERVICE)
+		mockQS.EXPECT().GetConfigManager().Return(newTestConfigManager(1, 120*1<<30)).Once()
+		mockQS.EXPECT().CheckUploadQuota(mock.Anything, uint(1), mock.AnythingOfType("uint64"), mock.Anything).Return(quotaCore.QuotaCheckResult{
+			Allowed: true,
+		}, nil).Maybe()
+		mockQS.EXPECT().CheckDownloadQuota(mock.Anything, uint(1), mock.AnythingOfType("uint64"), mock.Anything).Return(quotaCore.QuotaCheckResult{
+			Allowed: true,
+		}, nil).Maybe()
 
 		quotaSvc := core.GetService[pluginCore.QuotaService](ctx, pluginCore.QUOTA_SERVICE)
 		result, err := quotaSvc.ConnectQuotaCheck(context.Background(), 1)
@@ -435,15 +492,10 @@ func TestEnforceFundingTarget_IgnoresAppCount(t *testing.T) {
 	storageLimitBytes := uint64(120 * 1 << 30) // 120 GiB
 
 	// Three connected apps still get the single shared user budget.
-	expectedFundTargetBytes := internal.CalculateFundTargetBytes(1)
+	expectedUserTargetBytes := internal.BandwidthBytesPerInterval(testBandwidthBytesPerSec)
+	expectedFundTargetBytes := internal.CalculateFundTargetBytes(1, expectedUserTargetBytes)
 
-	mockCM := &mockConfigManager{}
-	mockCM.On("ResolveEffectiveLimits", mock.Anything, userID).Return(&quotaCore.EffectiveLimits{
-		HasStorageLimitConfig: true,
-		StorageLimitConfig: &quotaCore.Limit{
-			Bytes: storageLimitBytes,
-		},
-	}, nil)
+	mockCM := newTestConfigManager(userID, storageLimitBytes)
 
 	mockQuotaSvc.EXPECT().GetConfigManager().Return(mockCM).Maybe()
 	mockQuotaSvc.EXPECT().CheckStorageQuota(mock.Anything, mock.Anything, mock.Anything).Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
@@ -513,9 +565,10 @@ func TestConnectQuotaCheck_AppCountDoesNotScalePrediction(t *testing.T) {
 
 		// Two existing apps must not increase the prediction: all apps
 		// share the same user quota.
-		expectedUploadBytes, expectedDownloadBytes := internal.PredictedBandwidthBytes()
+		expectedUploadBytes, expectedDownloadBytes := internal.PredictedBandwidthBytes(testBandwidthBytesPerSec)
 
 		mockQS := core.GetService[*quotaCore.MockQuotaService](ctx, quotaCore.QUOTA_SERVICE)
+		mockQS.EXPECT().GetConfigManager().Return(newTestConfigManager(userID, 120*1<<30)).Once()
 		mockQS.EXPECT().CheckUploadQuota(mock.Anything, userID, expectedUploadBytes, mock.Anything).Return(quotaCore.QuotaCheckResult{
 			Allowed: true,
 		}, nil).Once()
@@ -540,13 +593,7 @@ func TestEnforceFundingTarget_OneOffCall_IgnoresAppAccounts(t *testing.T) {
 	quotaKey := "user-500"
 	storageLimitBytes := uint64(120 * 1 << 30)
 
-	mockCM := &mockConfigManager{}
-	mockCM.On("ResolveEffectiveLimits", mock.Anything, userID).Return(&quotaCore.EffectiveLimits{
-		HasStorageLimitConfig: true,
-		StorageLimitConfig: &quotaCore.Limit{
-			Bytes: storageLimitBytes,
-		},
-	}, nil)
+	mockCM := newTestConfigManager(userID, storageLimitBytes)
 
 	mockQuotaSvc.EXPECT().GetConfigManager().Return(mockCM).Maybe()
 	mockQuotaSvc.EXPECT().CheckStorageQuota(mock.Anything, mock.Anything, mock.Anything).Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
@@ -558,7 +605,8 @@ func TestEnforceFundingTarget_OneOffCall_IgnoresAppAccounts(t *testing.T) {
 		Description: "test quota",
 	}, nil).Maybe()
 
-	expectedFundTargetBytes := internal.CalculateFundTargetBytes(1)
+	expectedUserTargetBytes := internal.BandwidthBytesPerInterval(testBandwidthBytesPerSec)
+	expectedFundTargetBytes := internal.CalculateFundTargetBytes(1, expectedUserTargetBytes)
 
 	mockAdmin.EXPECT().PutQuota(mock.Anything, quotaKey, mock.MatchedBy(func(req accounts.PutQuotaRequest) bool {
 		return req.FundTargetBytes != nil && *req.FundTargetBytes == expectedFundTargetBytes
@@ -608,9 +656,10 @@ func TestConnectQuotaCheck_UsesSingleUserBudget(t *testing.T) {
 		err := ctx.DB().Create(account).Error
 		require.NoError(tb, err)
 
-		expectedUploadBytes, expectedDownloadBytes := internal.PredictedBandwidthBytes()
+		expectedUploadBytes, expectedDownloadBytes := internal.PredictedBandwidthBytes(testBandwidthBytesPerSec)
 
 		mockQS := core.GetService[*quotaCore.MockQuotaService](ctx, quotaCore.QUOTA_SERVICE)
+		mockQS.EXPECT().GetConfigManager().Return(newTestConfigManager(userID, 120*1<<30)).Once()
 		mockQS.EXPECT().CheckUploadQuota(mock.Anything, userID, expectedUploadBytes, mock.Anything).Return(quotaCore.QuotaCheckResult{
 			Allowed: true,
 		}, nil).Maybe()
@@ -626,22 +675,153 @@ func TestConnectQuotaCheck_UsesSingleUserBudget(t *testing.T) {
 	}, opts)
 }
 
+// Issue 3: when the plan's bandwidth budget exceeds the remaining quota, the
+// target is clamped to the remaining bytes instead of being zeroed.
+func TestEnforceFundingTarget_ClampsTargetToRemainingQuota(t *testing.T) {
+	opts, mockAdmin, mockQuotaSvc := quotaTestOptionsWithMockAdminAndQuotaCoreHandle(t)
+
+	userID := uint(700)
+	quotaKey := "user-700"
+	storageLimitBytes := uint64(10 * 1 << 30) // 10 GiB
+	storageUsedBytes := uint64(4 * 1 << 30)   // 4 GiB
+	window := quotaCore.LimitWindow{Type: quotaCore.WindowTypeCalendarDay}
+	expectedUserTargetBytes := storageLimitBytes - storageUsedBytes // 6 GiB
+	expectedFundTargetBytes := expectedUserTargetBytes / 3
+
+	mockCM := &mockConfigManager{}
+	mockCM.On("ResolveEffectiveLimits", mock.Anything, userID).Return(&quotaCore.EffectiveLimits{
+		BandwidthBytesPerSec:  testBandwidthBytesPerSec,
+		HasStorageLimitConfig: true,
+		StorageLimitConfig: &quotaCore.Limit{
+			Bytes:  storageLimitBytes,
+			Window: window,
+		},
+	}, nil)
+
+	mockUsage := quotaCore.NewMockUsageManager(t)
+	mockUsage.EXPECT().GetUsageForWindow(mock.Anything, userID, quotaCore.UsageTypeStorageAdd, window).
+		Return(storageUsedBytes, time.Now(), time.Now(), nil).Once()
+
+	mockQuotaSvc.EXPECT().GetConfigManager().Return(mockCM).Maybe()
+	mockQuotaSvc.EXPECT().GetUsageManager().Return(mockUsage).Once()
+	mockQuotaSvc.EXPECT().CheckStorageQuota(mock.Anything, userID, expectedUserTargetBytes).Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
+	mockQuotaSvc.EXPECT().CheckUploadQuota(mock.Anything, userID, expectedUserTargetBytes).Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
+	mockQuotaSvc.EXPECT().CheckDownloadQuota(mock.Anything, userID, expectedUserTargetBytes).Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
+
+	mockAdmin.EXPECT().Quota(mock.Anything, quotaKey).Return(accounts.Quota{
+		Key:         quotaKey,
+		Description: "test quota",
+	}, nil).Maybe()
+	mockAdmin.EXPECT().PutQuota(mock.Anything, quotaKey, mock.MatchedBy(func(req accounts.PutQuotaRequest) bool {
+		return req.FundTargetBytes != nil && *req.FundTargetBytes == expectedFundTargetBytes
+	})).Return(nil).Once()
+
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		account := &siaDB.SiaAccount{UserID: userID, QuotaKey: quotaKey}
+		require.NoError(tb, ctx.DB().Create(account).Error)
+
+		quotaSvc := core.GetService[pluginCore.QuotaService](ctx, pluginCore.QUOTA_SERVICE)
+		quotaSvc.(*QuotaService).activeContractCount.Store(3)
+		require.NoError(tb, quotaSvc.EnforceFundingTarget(context.Background(), userID))
+	}, opts)
+}
+
+// Issue 3: the connect prediction is also clamped to remaining quota, so a
+// plan smaller than one interval's bandwidth budget is still usable.
+func TestConnectQuotaCheck_ClampsPredictionToRemainingQuota(t *testing.T) {
+	opts, _ := quotaTestOptionsWithMockAdminAndQuotaCore(t)
+
+	userID := uint(701)
+	storageLimitBytes := uint64(10 * 1 << 30)
+	storageUsedBytes := uint64(4 * 1 << 30)
+	window := quotaCore.LimitWindow{Type: quotaCore.WindowTypeCalendarDay}
+	expectedUserTargetBytes := storageLimitBytes - storageUsedBytes
+
+	mockCM := &mockConfigManager{}
+	mockCM.On("ResolveEffectiveLimits", mock.Anything, userID).Return(&quotaCore.EffectiveLimits{
+		BandwidthBytesPerSec:  testBandwidthBytesPerSec,
+		HasStorageLimitConfig: true,
+		StorageLimitConfig: &quotaCore.Limit{
+			Bytes:  storageLimitBytes,
+			Window: window,
+		},
+	}, nil)
+
+	mockUsage := quotaCore.NewMockUsageManager(t)
+	mockUsage.EXPECT().GetUsageForWindow(mock.Anything, userID, quotaCore.UsageTypeStorageAdd, window).
+		Return(storageUsedBytes, time.Now(), time.Now(), nil).Once()
+
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		account := &siaDB.SiaAccount{UserID: userID, ConnectKey: "test-key-clamped", FundTargetBytes: 1 << 30}
+		require.NoError(tb, ctx.DB().Create(account).Error)
+
+		mockQS := core.GetService[*quotaCore.MockQuotaService](ctx, quotaCore.QUOTA_SERVICE)
+		mockQS.EXPECT().GetConfigManager().Return(mockCM).Once()
+		mockQS.EXPECT().GetUsageManager().Return(mockUsage).Once()
+		mockQS.EXPECT().CheckUploadQuota(mock.Anything, userID, expectedUserTargetBytes, mock.Anything).Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Once()
+		mockQS.EXPECT().CheckDownloadQuota(mock.Anything, userID, expectedUserTargetBytes, mock.Anything).Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Once()
+
+		quotaSvc := core.GetService[pluginCore.QuotaService](ctx, pluginCore.QUOTA_SERVICE)
+		result, err := quotaSvc.ConnectQuotaCheck(context.Background(), userID)
+		require.NoError(tb, err)
+		assert.True(tb, result.HasQuota)
+	}, opts)
+}
+
+// A plan without a bandwidth rate fails closed.
+func TestEnforceFundingTarget_ZeroBandwidthFailsClosed(t *testing.T) {
+	opts, mockAdmin, mockQuotaSvc := quotaTestOptionsWithMockAdminAndQuotaCoreHandle(t)
+
+	userID := uint(702)
+	quotaKey := "user-702"
+
+	mockCM := &mockConfigManager{}
+	mockCM.On("ResolveEffectiveLimits", mock.Anything, userID).Return(&quotaCore.EffectiveLimits{
+		HasStorageLimitConfig: true,
+		StorageLimitConfig:    &quotaCore.Limit{Bytes: 10 * 1 << 30},
+	}, nil)
+
+	mockQuotaSvc.EXPECT().GetConfigManager().Return(mockCM).Maybe()
+	mockAdmin.EXPECT().Quota(mock.Anything, quotaKey).Return(accounts.Quota{
+		Key:         quotaKey,
+		Description: "test quota",
+	}, nil).Maybe()
+	mockAdmin.EXPECT().PutQuota(mock.Anything, quotaKey, mock.MatchedBy(func(req accounts.PutQuotaRequest) bool {
+		return req.FundTargetBytes != nil && *req.FundTargetBytes == 0
+	})).Return(nil).Once()
+
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		account := &siaDB.SiaAccount{UserID: userID, QuotaKey: quotaKey, FundTargetBytes: 1 << 30}
+		require.NoError(tb, ctx.DB().Create(account).Error)
+
+		quotaSvc := core.GetService[pluginCore.QuotaService](ctx, pluginCore.QUOTA_SERVICE)
+		quotaSvc.(*QuotaService).activeContractCount.Store(1)
+		require.NoError(tb, quotaSvc.EnforceFundingTarget(context.Background(), userID))
+	}, opts)
+}
+
 // Regression: CalculateFundTargetBytes edge cases.
 func TestCalculateFundTargetBytes_EdgeCases(t *testing.T) {
-	// Zero contracts → 0
-	assert.Equal(t, uint64(0), internal.CalculateFundTargetBytes(0))
-	// One contract → full user bandwidth budget
-	expected := internal.BandwidthBytesPerInterval()
-	assert.Equal(t, expected, internal.CalculateFundTargetBytes(1))
-	// Contracts split the same user budget, they do not add to it
-	assert.Equal(t, expected/2, internal.CalculateFundTargetBytes(2))
-	assert.Equal(t, expected/10, internal.CalculateFundTargetBytes(10))
+	expected := internal.BandwidthBytesPerInterval(testBandwidthBytesPerSec)
+
+	// Zero contracts or zero target → 0
+	assert.Equal(t, uint64(0), internal.CalculateFundTargetBytes(0, expected))
+	assert.Equal(t, uint64(0), internal.CalculateFundTargetBytes(1, 0))
+	// One contract → full user target
+	assert.Equal(t, expected, internal.CalculateFundTargetBytes(1, expected))
+	// Contracts split the same user target, they do not add to it
+	assert.Equal(t, expected/2, internal.CalculateFundTargetBytes(2, expected))
+	assert.Equal(t, expected/10, internal.CalculateFundTargetBytes(10, expected))
 }
 
 // Regression: PredictedBandwidthBytes is one user-wide budget per direction.
 func TestPredictedBandwidthBytes_UsesSingleUserBudget(t *testing.T) {
-	expected := internal.BandwidthBytesPerInterval()
-	upload, download := internal.PredictedBandwidthBytes()
+	expected := internal.BandwidthBytesPerInterval(testBandwidthBytesPerSec)
+	upload, download := internal.PredictedBandwidthBytes(testBandwidthBytesPerSec)
 	assert.Equal(t, expected, upload)
 	assert.Equal(t, expected, download)
+
+	upload, download = internal.PredictedBandwidthBytes(0)
+	assert.Equal(t, uint64(0), upload)
+	assert.Equal(t, uint64(0), download)
 }
