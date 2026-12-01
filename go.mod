@@ -4,7 +4,6 @@ go 1.27.0
 
 require (
 	github.com/Oudwins/zog v0.22.2
-	github.com/docker/go-units v0.5.0
 	github.com/google/uuid v1.6.0
 	github.com/labstack/echo/v4 v4.15.4
 	github.com/multiformats/go-multihash v0.2.3
@@ -14,7 +13,7 @@ require (
 	go.lumeweb.com/httputil v0.5.7
 	go.lumeweb.com/portal v0.5.2-0.20260730201040-773b7e256de8
 	go.lumeweb.com/portal-middleware v0.3.7
-	go.lumeweb.com/portal-plugin-quota v0.0.0-20260425220337-a342aa31f1f8
+	go.lumeweb.com/portal-plugin-quota v0.1.1-0.20261201163722-8835d3e9c921
 	go.lumeweb.com/portal-router v0.7.6
 	go.lumeweb.com/queryutil v0.3.23
 	go.lumeweb.com/web/go/portal-plugin-sia v0.0.0-20260630053457-d84cb76aa9af
@@ -71,6 +70,7 @@ require (
 	github.com/coreos/go-systemd/v22 v22.7.0 // indirect
 	github.com/davecgh/go-spew v1.1.2-0.20180830191138-d8f796af33cc // indirect
 	github.com/dlclark/regexp2 v1.11.5 // indirect
+	github.com/docker/go-units v0.5.0 // indirect
 	github.com/dunglas/httpsfv v1.1.0 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/fatih/structs v1.1.0 // indirect
