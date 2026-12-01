@@ -87,21 +87,26 @@ func (s *QuotaService) refreshActiveContractCount(ctx context.Context) {
 // resolveUserIntervalTarget resolves the plan's sustained bandwidth and the
 // smallest remaining quota across configured limits. It returns the user-wide
 // target for one funding interval: min(bandwidth * interval, remaining).
-// ok is false when the plan has no usable bandwidth or storage limit.
-func (s *QuotaService) resolveUserIntervalTarget(ctx context.Context, userID uint) (targetBytes uint64, ok bool) {
-	core.WithService[quotaCore.QuotaService](s.Context(), quotaCore.QUOTA_SERVICE, func(qs quotaCore.QuotaService) error {
+// ok is false when the plan has no usable bandwidth or storage limit. An error
+// means the quota state could not be read; callers must not treat that as a
+// zero quota.
+func (s *QuotaService) resolveUserIntervalTarget(ctx context.Context, userID uint) (targetBytes uint64, ok bool, err error) {
+	err = core.WithService[quotaCore.QuotaService](s.Context(), quotaCore.QUOTA_SERVICE, func(qs quotaCore.QuotaService) error {
 		configManager := qs.GetConfigManager()
 		if configManager == nil {
 			return nil
 		}
 
-		limits, err := configManager.ResolveEffectiveLimits(ctx, userID)
-		if err != nil || limits == nil {
-			s.Logger().Debug("funding target: no limits resolved",
+		limits, resolveErr := configManager.ResolveEffectiveLimits(ctx, userID)
+		if resolveErr != nil {
+			s.Logger().Warn("funding target: failed to resolve effective limits",
 				zap.Uint("userID", userID),
-				zap.Bool("limitsNil", limits == nil),
-				zap.Error(err),
+				zap.Error(resolveErr),
 			)
+			return resolveErr
+		}
+		if limits == nil {
+			s.Logger().Debug("funding target: no limits resolved", zap.Uint("userID", userID))
 			return nil
 		}
 
@@ -119,14 +124,13 @@ func (s *QuotaService) resolveUserIntervalTarget(ctx context.Context, userID uin
 
 		targetBytes = internalPkg.BandwidthBytesPerInterval(bandwidthBytesPerSec)
 
-		remaining, err := minRemainingQuotaBytes(ctx, qs, userID, limits)
-		if err != nil {
+		remaining, remainingErr := minRemainingQuotaBytes(ctx, qs, userID, limits)
+		if remainingErr != nil {
 			s.Logger().Warn("funding target: failed to resolve remaining quota",
 				zap.Uint("userID", userID),
-				zap.Error(err),
+				zap.Error(remainingErr),
 			)
-			targetBytes = 0
-			return nil
+			return remainingErr
 		}
 		if remaining < targetBytes {
 			targetBytes = remaining
@@ -142,12 +146,13 @@ func (s *QuotaService) resolveUserIntervalTarget(ctx context.Context, userID uin
 		return nil
 	})
 
-	return targetBytes, ok
+	return targetBytes, ok, err
 }
 
 // minRemainingQuotaBytes returns the smallest remaining byte count across the
-// user's configured limits. Limits without a window are effectively unlimited
-// and do not constrain the target.
+// user's configured limits. Limits without a window are treated by the quota
+// plugin as having no effective limit (GetWindowBytesRemaining returns max), so
+// they cannot constrain the target here either.
 func minRemainingQuotaBytes(ctx context.Context, qs quotaCore.QuotaService, userID uint, limits *quotaCore.EffectiveLimits) (uint64, error) {
 	remaining := ^uint64(0)
 	var usageManager quotaCore.UsageManager
@@ -220,7 +225,15 @@ func (s *QuotaService) ProvisionAccount(ctx context.Context, userID uint) error 
 			quotaKey := fmt.Sprintf("user-%d", userID)
 
 			var fundTargetBytes uint64
-			if userTargetBytes, ok := s.resolveUserIntervalTarget(ctx, userID); ok {
+			userTargetBytes, ok, err := s.resolveUserIntervalTarget(ctx, userID)
+			if err != nil {
+				s.Logger().Warn("provision account: failed to resolve funding target",
+					zap.Uint("userID", userID),
+					zap.Error(err),
+				)
+				return fmt.Errorf("failed to resolve funding target: %w", err)
+			}
+			if ok {
 				fundTargetBytes = internalPkg.CalculateFundTargetBytes(s.activeContractCount.Load(), userTargetBytes)
 			}
 
@@ -288,7 +301,14 @@ func (s *QuotaService) EnforceFundingTarget(ctx context.Context, userID uint) er
 			var fundTargetBytes uint64
 			overLimit := false
 
-			userTargetBytes, ok := s.resolveUserIntervalTarget(ctx, userID)
+			userTargetBytes, ok, err := s.resolveUserIntervalTarget(ctx, userID)
+			if err != nil {
+				s.Logger().Warn("enforce funding target: failed to resolve target, skipping update",
+					zap.Uint("userID", userID),
+					zap.Error(err),
+				)
+				return fmt.Errorf("failed to resolve funding target: %w", err)
+			}
 			if !ok {
 				s.Logger().Debug("enforce funding target: no usable plan bandwidth or limits, failing closed", zap.Uint("userID", userID))
 				fundTargetBytes = 0
@@ -299,59 +319,59 @@ func (s *QuotaService) EnforceFundingTarget(ctx context.Context, userID uint) er
 				// proportional share of the clamped interval target.
 				numContracts := s.activeContractCount.Load()
 				if numContracts == 0 {
-					s.Logger().Debug("enforce funding target: no active contracts, skipping", zap.Uint("userID", userID))
-					return nil
-				}
+					s.Logger().Debug("enforce funding target: no active contracts, zeroing target", zap.Uint("userID", userID))
+					fundTargetBytes = 0
+				} else {
+					fundTargetBytes = internalPkg.CalculateFundTargetBytes(numContracts, userTargetBytes)
+					s.Logger().Debug("enforce funding target: calculated fund target",
+						zap.Uint("userID", userID),
+						zap.Uint64("userTargetBytes", userTargetBytes),
+						zap.Uint64("numContracts", numContracts),
+						zap.Uint64("fundTargetBytes", fundTargetBytes),
+						zap.Uint64("accountFundTargetBytes", account.FundTargetBytes),
+					)
 
-				fundTargetBytes = internalPkg.CalculateFundTargetBytes(numContracts, userTargetBytes)
-				s.Logger().Debug("enforce funding target: calculated fund target",
-					zap.Uint("userID", userID),
-					zap.Uint64("userTargetBytes", userTargetBytes),
-					zap.Uint64("numContracts", numContracts),
-					zap.Uint64("fundTargetBytes", fundTargetBytes),
-					zap.Uint64("accountFundTargetBytes", account.FundTargetBytes),
-				)
+					if fundTargetBytes > 0 {
+						// Check storage quota against the clamped target. Storage
+						// growth is driven by uploads only — a user can't store more
+						// than they can transfer in one interval. All of the user's
+						// apps share this budget.
+						storageResult, err := quotaPkg.CheckStorageQuota(ctx, s.Context(), userID, userTargetBytes)
+						if err != nil {
+							s.Logger().Warn("failed to check storage quota", zap.Uint("userID", userID), zap.Error(err))
+						} else if storageResult != nil && !storageResult.Allowed {
+							s.Logger().Warn("enforce funding target: storage quota exceeded",
+								zap.Uint("userID", userID),
+								zap.Uint64("currentUsage", storageResult.Details.CurrentUsage),
+							)
+							overLimit = true
+						}
 
-				if fundTargetBytes > 0 {
-					// Check storage quota against the clamped target. Storage
-					// growth is driven by uploads only — a user can't store more
-					// than they can transfer in one interval. All of the user's
-					// apps share this budget.
-					storageResult, err := quotaPkg.CheckStorageQuota(ctx, s.Context(), userID, userTargetBytes)
-					if err != nil {
-						s.Logger().Warn("failed to check storage quota", zap.Uint("userID", userID), zap.Error(err))
-					} else if storageResult != nil && !storageResult.Allowed {
-						s.Logger().Warn("enforce funding target: storage quota exceeded",
-							zap.Uint("userID", userID),
-							zap.Uint64("currentUsage", storageResult.Details.CurrentUsage),
-						)
-						overLimit = true
-					}
+						// Upload and download both use the same clamped user-wide
+						// target; the smallest remaining limit already caps it.
+						uploadResult, err := quotaPkg.CheckUploadQuota(ctx, s.Context(), userID, userTargetBytes)
+						if err != nil {
+							s.Logger().Warn("failed to check upload quota", zap.Uint("userID", userID), zap.Uint64("uploadBytes", userTargetBytes), zap.Error(err))
+						} else if uploadResult != nil && !uploadResult.Allowed {
+							s.Logger().Warn("enforce funding target: upload quota exceeded",
+								zap.Uint("userID", userID),
+								zap.Uint64("uploadBytes", userTargetBytes),
+								zap.Uint64("currentUsage", uploadResult.Details.CurrentUsage),
+							)
+							overLimit = true
+						}
 
-					// Upload and download both use the same clamped user-wide
-					// target; the smallest remaining limit already caps it.
-					uploadResult, err := quotaPkg.CheckUploadQuota(ctx, s.Context(), userID, userTargetBytes)
-					if err != nil {
-						s.Logger().Warn("failed to check upload quota", zap.Uint("userID", userID), zap.Uint64("uploadBytes", userTargetBytes), zap.Error(err))
-					} else if uploadResult != nil && !uploadResult.Allowed {
-						s.Logger().Warn("enforce funding target: upload quota exceeded",
-							zap.Uint("userID", userID),
-							zap.Uint64("uploadBytes", userTargetBytes),
-							zap.Uint64("currentUsage", uploadResult.Details.CurrentUsage),
-						)
-						overLimit = true
-					}
-
-					downloadResult, err := quotaPkg.CheckDownloadQuota(ctx, s.Context(), userID, userTargetBytes)
-					if err != nil {
-						s.Logger().Warn("failed to check download quota", zap.Uint("userID", userID), zap.Uint64("downloadBytes", userTargetBytes), zap.Error(err))
-					} else if downloadResult != nil && !downloadResult.Allowed {
-						s.Logger().Warn("enforce funding target: download quota exceeded",
-							zap.Uint("userID", userID),
-							zap.Uint64("downloadBytes", userTargetBytes),
-							zap.Uint64("currentUsage", downloadResult.Details.CurrentUsage),
-						)
-						overLimit = true
+						downloadResult, err := quotaPkg.CheckDownloadQuota(ctx, s.Context(), userID, userTargetBytes)
+						if err != nil {
+							s.Logger().Warn("failed to check download quota", zap.Uint("userID", userID), zap.Uint64("downloadBytes", userTargetBytes), zap.Error(err))
+						} else if downloadResult != nil && !downloadResult.Allowed {
+							s.Logger().Warn("enforce funding target: download quota exceeded",
+								zap.Uint("userID", userID),
+								zap.Uint64("downloadBytes", userTargetBytes),
+								zap.Uint64("currentUsage", downloadResult.Details.CurrentUsage),
+							)
+							overLimit = true
+						}
 					}
 				}
 			}
@@ -418,7 +438,15 @@ func (s *QuotaService) ConnectQuotaCheck(ctx context.Context, userID uint) (*plu
 	// 2. Resolve the plan's sustained rate and clamp the predicted interval
 	//    target to the smallest remaining quota. All of the user's apps share
 	//    one quota, so the prediction does not scale with app count.
-	userTargetBytes, ok := s.resolveUserIntervalTarget(ctx, userID)
+	userTargetBytes, ok, err := s.resolveUserIntervalTarget(ctx, userID)
+	if err != nil {
+		s.Logger().Warn("connect quota check: failed to resolve target, blocking",
+			zap.Uint("userID", userID),
+			zap.Error(err),
+		)
+		result.HasQuota = false
+		return result, nil
+	}
 	if !ok || userTargetBytes == 0 {
 		s.Logger().Warn("connect quota check: blocking - no usable plan bandwidth or remaining quota",
 			zap.Uint("userID", userID),

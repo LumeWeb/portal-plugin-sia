@@ -2,6 +2,7 @@ package quota
 
 import (
 	"context"
+	"errors"
 	"math"
 	"testing"
 	"time"
@@ -798,6 +799,84 @@ func TestEnforceFundingTarget_ZeroBandwidthFailsClosed(t *testing.T) {
 		quotaSvc.(*QuotaService).activeContractCount.Store(1)
 		require.NoError(tb, quotaSvc.EnforceFundingTarget(context.Background(), userID))
 	}, opts)
+}
+
+// No active contracts means there is nothing to fund; the target must be
+// zeroed instead of leaving a stale value in indexd.
+func TestEnforceFundingTarget_NoActiveContractsZeroesTarget(t *testing.T) {
+	opts, mockAdmin, mockQuotaSvc := quotaTestOptionsWithMockAdminAndQuotaCoreHandle(t)
+
+	userID := uint(703)
+	quotaKey := "user-703"
+
+	mockQuotaSvc.EXPECT().GetConfigManager().Return(newTestConfigManager(userID, 120*1<<30)).Once()
+	mockAdmin.EXPECT().Quota(mock.Anything, quotaKey).Return(accounts.Quota{
+		Key:         quotaKey,
+		Description: "test quota",
+	}, nil).Maybe()
+	mockAdmin.EXPECT().PutQuota(mock.Anything, quotaKey, mock.MatchedBy(func(req accounts.PutQuotaRequest) bool {
+		return req.FundTargetBytes != nil && *req.FundTargetBytes == 0
+	})).Return(nil).Once()
+
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		account := &siaDB.SiaAccount{UserID: userID, QuotaKey: quotaKey, FundTargetBytes: 1 << 30}
+		require.NoError(tb, ctx.DB().Create(account).Error)
+
+		quotaSvc := core.GetService[pluginCore.QuotaService](ctx, pluginCore.QUOTA_SERVICE)
+		require.NoError(tb, quotaSvc.EnforceFundingTarget(context.Background(), userID))
+	}, opts)
+}
+
+// A transient usage-store error must skip the update so a paying user keeps
+// their previous target instead of being zeroed.
+func TestEnforceFundingTarget_UsageReadErrorSkipsUpdate(t *testing.T) {
+	opts, _ := quotaTestOptionsWithMockAdminAndQuotaCore(t)
+
+	userID := uint(704)
+	quotaKey := "user-704"
+	window := quotaCore.LimitWindow{Type: quotaCore.WindowTypeCalendarDay}
+
+	mockCM := &mockConfigManager{}
+	mockCM.On("ResolveEffectiveLimits", mock.Anything, userID).Return(&quotaCore.EffectiveLimits{
+		BandwidthBytesPerSec:  testBandwidthBytesPerSec,
+		HasStorageLimitConfig: true,
+		StorageLimitConfig: &quotaCore.Limit{
+			Bytes:  10 * 1 << 30,
+			Window: window,
+		},
+	}, nil)
+
+	mockUsage := quotaCore.NewMockUsageManager(t)
+	mockUsage.EXPECT().GetUsageForWindow(mock.Anything, userID, quotaCore.UsageTypeStorageAdd, window).
+		Return(uint64(0), time.Time{}, time.Time{}, errors.New("usage store unavailable")).Once()
+
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		account := &siaDB.SiaAccount{UserID: userID, QuotaKey: quotaKey, FundTargetBytes: 1 << 30}
+		require.NoError(tb, ctx.DB().Create(account).Error)
+
+		mockQS := core.GetService[*quotaCore.MockQuotaService](ctx, quotaCore.QUOTA_SERVICE)
+		mockQS.EXPECT().GetConfigManager().Return(mockCM).Once()
+		mockQS.EXPECT().GetUsageManager().Return(mockUsage).Once()
+
+		quotaSvc := core.GetService[pluginCore.QuotaService](ctx, pluginCore.QUOTA_SERVICE)
+		err := quotaSvc.EnforceFundingTarget(context.Background(), userID)
+		require.Error(tb, err)
+		require.Contains(tb, err.Error(), "usage store unavailable")
+	}, opts)
+}
+
+// Windowless limits are unbounded in the quota plugin, so they do not clamp
+// the interval target. This matches GetWindowBytesRemaining's semantics.
+func TestMinRemainingQuotaBytes_WindowlessLimitsAreUnbounded(t *testing.T) {
+	limits := &quotaCore.EffectiveLimits{
+		StorageLimitConfig:  &quotaCore.Limit{Bytes: 1 << 30},
+		UploadLimitConfig:   &quotaCore.Limit{Bytes: 1 << 20},
+		DownloadLimitConfig: &quotaCore.Limit{Bytes: 1 << 20},
+	}
+
+	remaining, err := minRemainingQuotaBytes(context.Background(), nil, 1, limits)
+	require.NoError(t, err)
+	assert.Equal(t, ^uint64(0), remaining)
 }
 
 // Regression: CalculateFundTargetBytes edge cases.
