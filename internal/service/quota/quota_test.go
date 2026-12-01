@@ -3,7 +3,6 @@ package quota
 import (
 	"context"
 	"errors"
-	"math"
 	"testing"
 	"time"
 
@@ -150,7 +149,7 @@ func TestProvisionAccount_Success(t *testing.T) {
 	opts, mockAdmin := quotaTestOptionsWithMockAdmin(t)
 
 	mockAdmin.EXPECT().PutQuota(mock.Anything, "user-1", mock.MatchedBy(func(req accounts.PutQuotaRequest) bool {
-		return req.MaxPinnedData == math.MaxInt64-1
+		return req.MaxPinnedData == internal.MaxPinnedDataSafeForJS
 	})).Return(nil)
 	mockAdmin.EXPECT().AddAppConnectKey(mock.Anything, mock.AnythingOfType("accounts.AppConnectKeyRequest")).Return(accounts.ConnectKey{
 		Key: "test-connect-key",
@@ -339,15 +338,20 @@ func TestEnforceFundingTarget_AppliesCalculateFundTargetBytes(t *testing.T) {
 	mockQuotaSvc.EXPECT().CheckUploadQuota(mock.Anything, mock.Anything, mock.Anything).Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
 	mockQuotaSvc.EXPECT().CheckDownloadQuota(mock.Anything, mock.Anything, mock.Anything).Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
 
-	// UpdateFundTargetBytes reads existing quota first (PutQuota is full replace)
+	// UpdateFundTargetBytes reads existing quota first (PutQuota is full replace).
+	// Simulate an older account provisioned above the wasm SDK's safe integer
+	// range; the rewrite must clamp it.
 	mockAdmin.EXPECT().Quota(mock.Anything, quotaKey).Return(accounts.Quota{
-		Key:         quotaKey,
-		Description: "test quota",
+		Key:           quotaKey,
+		Description:   "test quota",
+		MaxPinnedData: internal.MaxPinnedDataSafeForJS + 1,
 	}, nil).Maybe()
 
-	// capture the PutQuota request to verify FundTargetBytes
+	// capture the PutQuota request to verify FundTargetBytes and the clamp
 	mockAdmin.EXPECT().PutQuota(mock.Anything, quotaKey, mock.MatchedBy(func(req accounts.PutQuotaRequest) bool {
-		return req.FundTargetBytes != nil && *req.FundTargetBytes == expectedFundTargetBytes
+		return req.FundTargetBytes != nil &&
+			*req.FundTargetBytes == expectedFundTargetBytes &&
+			req.MaxPinnedData == internal.MaxPinnedDataSafeForJS
 	})).Return(nil).Once()
 
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {

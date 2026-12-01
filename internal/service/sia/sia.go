@@ -482,8 +482,11 @@ func (s *SiaService) UpdateFundTargetBytes(ctx context.Context, userID uint, fun
 			quotaReq := accounts.PutQuotaRequest{
 				Description:     existingQuota.Description,
 				FundTargetBytes: &fundTargetBytes,
-				MaxPinnedData:   existingQuota.MaxPinnedData,
-				TotalUses:       existingQuota.TotalUses,
+				// Keep existing quotas within the wasm SDK's safe integer range.
+				// Older accounts were provisioned with a limit above it and would
+				// make the SDK's account() throw until sia-sdk-rs#546 is GA.
+				MaxPinnedData: min(existingQuota.MaxPinnedData, internal.MaxPinnedDataSafeForJS),
+				TotalUses:     existingQuota.TotalUses,
 			}
 
 			if err := s.adminClient.PutQuota(ctx, account.QuotaKey, quotaReq); err != nil {
