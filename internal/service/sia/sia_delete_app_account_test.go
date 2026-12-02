@@ -1,12 +1,15 @@
 package sia
 
 import (
+	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	pluginCore "go.lumeweb.com/portal-plugin-sia/core"
+	"go.lumeweb.com/portal-plugin-sia/internal"
 	"go.lumeweb.com/portal-plugin-sia/internal/db"
 	siaMocks "go.lumeweb.com/portal-plugin-sia/internal/testing/mocks"
 	"go.lumeweb.com/portal/core"
@@ -120,6 +123,65 @@ func TestDeleteAppAccount_ReleasesPinWhenLastApp(t *testing.T) {
 		// would keep the slab looking referenced and block future releases.
 		assert.Equal(tb, int64(0), countLiveRows(tb, ctx, &db.SiaSlab{}, "sia_app_account_id = ?", appAccount.ID))
 		assert.Equal(tb, int64(0), countLiveRows(tb, ctx, &db.SiaObject{}, "sia_app_account_id = ?", appAccount.ID))
+	}, TestOptions)
+}
+
+// TestDeleteAppAccount_ReleasesObjectPinWhenLastApp: object pins are virtual
+// per-user rows created by the object handler, so the deleted app's objects
+// must not leave ghost pins and uploads behind.
+func TestDeleteAppAccount_ReleasesObjectPinWhenLastApp(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		pk := generateTestPublicKey()
+		siaSvc, appAccount := setupDeletableApp(tb, ctx, 1, pk)
+
+		// The app pinned an object; its slabs are tracked separately.
+		objectID := generateSlabID()
+		require.NoError(tb, siaSvc.RegisterObject(ctx, appAccount.ID, objectID, nil))
+
+		objectHash, err := internal.NewSiaHash(objectID)
+		require.NoError(tb, err)
+		matchesObject := mock.MatchedBy(func(h core.StorageHash) bool {
+			return h != nil && bytes.Equal(h.Multihash(), objectHash.Multihash())
+		})
+
+		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
+		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
+
+		mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, matchesObject).Return([]*models.Pin{
+			{Model: gorm.Model{ID: 11}, UserID: 1, UploadID: 11},
+		}, nil).Once()
+		mockPinSvc.EXPECT().DeletePin(mock.Anything, uint(11)).Return(nil).Once()
+		mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, matchesObject).Return(nil).Once()
+
+		require.NoError(tb, siaSvc.DeleteAppAccount(ctx, appAccount.SiaAccountID, pk))
+
+		mockPinSvc.AssertExpectations(tb)
+		mockUploadSvc.AssertExpectations(tb)
+	}, TestOptions)
+}
+
+// TestReleaseUserPinAndUpload_KeepsUploadWhenPinDeleteFails: a pin that could
+// not be deleted still references the upload, so removing the upload would
+// break the record that pin points at.
+func TestReleaseUserPinAndUpload_KeepsUploadWhenPinDeleteFails(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		siaSvc := core.GetService[*SiaService](ctx, pluginCore.SIA_SERVICE)
+
+		slabID := generateSlabID()
+		storageHash, err := internal.NewSiaHash(slabID)
+		require.NoError(tb, err)
+
+		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
+		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
+
+		mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, storageHashMatcher()).Return([]*models.Pin{
+			{Model: gorm.Model{ID: 5}, UserID: 1, UploadID: 5},
+		}, nil).Once()
+		mockPinSvc.EXPECT().DeletePin(mock.Anything, uint(5)).Return(errors.New("db down")).Once()
+
+		siaSvc.releaseUserPinAndUpload(ctx, 1, storageHash, slabID)
+
+		mockUploadSvc.AssertNotCalled(tb, "DeleteUpload", mock.Anything, mock.Anything)
 	}, TestOptions)
 }
 

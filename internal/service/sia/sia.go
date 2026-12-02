@@ -238,6 +238,13 @@ func (s *SiaService) deleteAppAccountLocal(ctx context.Context, appAccount siaDB
 	ctx, span := core.TraceMethod(ctx, "SiaService.deleteAppAccountLocal")
 	defer span.End()
 
+	// Resolve the user first: once the rows are gone a cleanup abort cannot be
+	// retried, because the app account is no longer found.
+	account, err := s.GetAccountByID(ctx, appAccount.SiaAccountID)
+	if err != nil {
+		return fmt.Errorf("failed to get sia account: %w", err)
+	}
+
 	// Read what to release before the rows disappear.
 	var slabs []siaDB.SiaSlab
 	if err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
@@ -274,11 +281,6 @@ func (s *SiaService) deleteAppAccountLocal(ctx context.Context, appAccount siaDB
 		return fmt.Errorf("failed to delete app account: %w", err)
 	}
 
-	account, err := s.GetAccountByID(ctx, appAccount.SiaAccountID)
-	if err != nil {
-		return fmt.Errorf("failed to get sia account: %w", err)
-	}
-
 	for _, slab := range slabs {
 		tracked, err := s.siaAccountTracksSlab(ctx, appAccount.SiaAccountID, slab.SlabID)
 		if err != nil {
@@ -289,10 +291,53 @@ func (s *SiaService) deleteAppAccountLocal(ctx context.Context, appAccount siaDB
 		if tracked {
 			continue
 		}
-		s.releaseUserPinAndUpload(ctx, account.UserID, slab.SlabID)
+		storageHash, err := internal.NewSiaHash(slab.SlabID)
+		if err != nil {
+			s.Logger().Error("invalid slab ID hash", zap.String("slabID", slab.SlabID), zap.Error(err))
+			continue
+		}
+		s.releaseUserPinAndUpload(ctx, account.UserID, storageHash, slab.SlabID)
+	}
+
+	// The app's object pins are virtual per-user rows created by the object
+	// handler; drop them too unless another app of the user still has the
+	// object, otherwise the user keeps ghost pins and uploads.
+	for _, objectID := range objectIDs {
+		tracked, err := s.siaAccountTracksObject(ctx, appAccount.SiaAccountID, objectID)
+		if err != nil {
+			s.Logger().Error("failed to check object references; keeping pin",
+				zap.String("objectID", objectID), zap.Error(err))
+			continue
+		}
+		if tracked {
+			continue
+		}
+		storageHash, err := internal.NewSiaHash(objectID)
+		if err != nil {
+			s.Logger().Error("invalid object ID hash", zap.String("objectID", objectID), zap.Error(err))
+			continue
+		}
+		s.releaseUserPinAndUpload(ctx, account.UserID, storageHash, objectID)
 	}
 
 	return nil
+}
+
+// siaAccountTracksObject reports whether any live app account of the Sia
+// account still has an object row for objectID.
+func (s *SiaService) siaAccountTracksObject(ctx context.Context, siaAccountID uint, objectID string) (bool, error) {
+	var count int64
+	err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+		return tx.WithContext(ctx).Model(&siaDB.SiaObject{}).
+			Joins("JOIN sia_app_accounts ON sia_app_accounts.id = sia_objects.sia_app_account_id").
+			Where("sia_app_accounts.sia_account_id = ? AND sia_app_accounts.deleted_at IS NULL", siaAccountID).
+			Where("sia_objects.object_id = ?", objectID).
+			Count(&count)
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to count object references: %w", err)
+	}
+	return count > 0, nil
 }
 
 // siaAccountTracksSlab reports whether any live app account of the Sia account
@@ -300,7 +345,7 @@ func (s *SiaService) deleteAppAccountLocal(ctx context.Context, appAccount siaDB
 func (s *SiaService) siaAccountTracksSlab(ctx context.Context, siaAccountID uint, slabID string) (bool, error) {
 	var count int64
 	err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
-		return tx.Model(&siaDB.SiaSlab{}).
+		return tx.WithContext(ctx).Model(&siaDB.SiaSlab{}).
 			Joins("JOIN sia_app_accounts ON sia_app_accounts.id = sia_slabs.sia_app_account_id").
 			Where("sia_app_accounts.sia_account_id = ? AND sia_app_accounts.deleted_at IS NULL", siaAccountID).
 			Where("sia_slabs.slab_id = ?", slabID).
@@ -312,22 +357,15 @@ func (s *SiaService) siaAccountTracksSlab(ctx context.Context, siaAccountID uint
 	return count > 0, nil
 }
 
-// releaseUserPinAndUpload deletes the user's pin for a slab and emits the
-// unpinned event, then deletes the upload once no pin of any user still
-// references it.
-func (s *SiaService) releaseUserPinAndUpload(ctx context.Context, userID uint, slabID string) {
-	storageHash, err := internal.NewSiaHash(slabID)
-	if err != nil {
-		s.Logger().Error("invalid slab ID hash", zap.String("slabID", slabID), zap.Error(err))
-		return
-	}
-
+// releaseUserPinAndUpload deletes the user's pin for ref and emits the unpinned
+// event, then deletes the upload once no pin of any user still references it.
+func (s *SiaService) releaseUserPinAndUpload(ctx context.Context, userID uint, storageHash core.StorageHash, ref string) {
 	pinSvc := core.GetService[core.PinService](s.Context(), core.PIN_SERVICE)
 	uploadSvc := core.GetService[core.UploadService](s.Context(), core.UPLOAD_SERVICE)
 
 	pins, err := pinSvc.GetAllPinsByHash(ctx, storageHash)
 	if err != nil {
-		s.Logger().Error("failed to get pins by hash", zap.String("slabID", slabID), zap.Error(err))
+		s.Logger().Error("failed to get pins by hash", zap.String("ref", ref), zap.Error(err))
 		return
 	}
 
@@ -338,6 +376,8 @@ func (s *SiaService) releaseUserPinAndUpload(ctx context.Context, userID uint, s
 			continue
 		}
 		if err := pinSvc.DeletePin(ctx, pin.ID); err != nil {
+			// The pin may still exist, so its upload must stay too.
+			remaining++
 			s.Logger().Error("failed to delete pin", zap.Uint("pinID", pin.ID), zap.Error(err))
 			continue
 		}
@@ -349,7 +389,7 @@ func (s *SiaService) releaseUserPinAndUpload(ctx context.Context, userID uint, s
 	}
 
 	if err := uploadSvc.DeleteUpload(ctx, storageHash); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-		s.Logger().Error("failed to delete upload", zap.String("slabID", slabID), zap.Error(err))
+		s.Logger().Error("failed to delete upload", zap.String("ref", ref), zap.Error(err))
 	}
 }
 
