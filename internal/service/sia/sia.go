@@ -611,21 +611,21 @@ func (s *SiaService) RegisterObject(ctx context.Context, siaAppAccountID uint, o
 	return db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
 		// Create/update object record (finding existing first by composite key)
 		var siaObject siaDB.SiaObject
-		result := tx.Where("sia_app_account_id = ? AND object_id = ? AND deleted_at IS NULL", siaAppAccountID, objectID).First(&siaObject)
+		result := tx.WithContext(ctx).Where("sia_app_account_id = ? AND object_id = ? AND deleted_at IS NULL", siaAppAccountID, objectID).First(&siaObject)
 		if result.Error != nil {
 			// Need to create a new object
 			siaObject = siaDB.SiaObject{
 				SiaAppAccountID: siaAppAccountID,
 				ObjectID:        objectID,
 			}
-			if err := tx.Create(&siaObject).Error; err != nil {
+			if err := tx.WithContext(ctx).Create(&siaObject).Error; err != nil {
 				return tx
 			}
 		}
 
 		// Resolve slab IDs to SiaSlab records and create join entries
 		for _, slabID := range slabIDs {
-			slab, repaired, err := findOrRepairSlab(tx, siaAppAccountID, slabID)
+			slab, repaired, err := findOrRepairSlab(ctx, tx, siaAppAccountID, slabID)
 			if err != nil {
 				tx.AddError(err)
 				return tx
@@ -638,7 +638,7 @@ func (s *SiaService) RegisterObject(ctx context.Context, siaAppAccountID uint, o
 			}
 
 			// Create join record with conflict handling
-			if err := tx.Clauses(clause.OnConflict{
+			if err := tx.WithContext(ctx).Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "sia_object_id"}, {Name: "sia_slab_id"}},
 				DoNothing: true,
 			}).Create(&siaDB.SiaObjectSlab{
@@ -659,9 +659,9 @@ func (s *SiaService) RegisterObject(ctx context.Context, siaAppAccountID uint, o
 // slabs the app pins, so a missing row means the mirror is behind, not that the
 // edge is bogus. The row is repaired because dropping the edge would let a later
 // unpin free data this object still references.
-func findOrRepairSlab(tx *gorm.DB, siaAppAccountID uint, slabID string) (*siaDB.SiaSlab, bool, error) {
+func findOrRepairSlab(ctx context.Context, tx *gorm.DB, siaAppAccountID uint, slabID string) (*siaDB.SiaSlab, bool, error) {
 	var slab siaDB.SiaSlab
-	err := tx.Where("sia_app_account_id = ? AND slab_id = ? AND deleted_at IS NULL", siaAppAccountID, slabID).First(&slab).Error
+	err := tx.WithContext(ctx).Where("sia_app_account_id = ? AND slab_id = ? AND deleted_at IS NULL", siaAppAccountID, slabID).First(&slab).Error
 	if err == nil {
 		return &slab, false, nil
 	}
@@ -669,7 +669,7 @@ func findOrRepairSlab(tx *gorm.DB, siaAppAccountID uint, slabID string) (*siaDB.
 		return nil, false, err
 	}
 
-	if err := tx.Clauses(clause.OnConflict{
+	if err := tx.WithContext(ctx).Clauses(clause.OnConflict{
 		Columns: []clause.Column{{Name: "sia_app_account_id"}, {Name: "slab_id"}},
 		DoUpdates: clause.Assignments(map[string]interface{}{
 			"updated_at": time.Now(),
@@ -682,7 +682,7 @@ func findOrRepairSlab(tx *gorm.DB, siaAppAccountID uint, slabID string) (*siaDB.
 		return nil, false, err
 	}
 
-	if err := tx.Where("sia_app_account_id = ? AND slab_id = ? AND deleted_at IS NULL", siaAppAccountID, slabID).First(&slab).Error; err != nil {
+	if err := tx.WithContext(ctx).Where("sia_app_account_id = ? AND slab_id = ? AND deleted_at IS NULL", siaAppAccountID, slabID).First(&slab).Error; err != nil {
 		return nil, false, err
 	}
 	return &slab, true, nil
