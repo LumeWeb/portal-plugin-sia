@@ -16,6 +16,7 @@ import (
 	coreTesting "go.lumeweb.com/portal/core/testing"
 	coreMocks "go.lumeweb.com/portal/core/testing/mocks"
 	"go.lumeweb.com/portal/db/models"
+	"go.lumeweb.com/portal/event"
 	"go.sia.tech/core/types"
 	"gorm.io/gorm"
 )
@@ -112,6 +113,9 @@ func TestDeleteAppAccount_ReleasesPinWhenLastApp(t *testing.T) {
 			{Model: gorm.Model{ID: 7}, UserID: 1, UploadID: 1},
 		}, nil).Once()
 		mockPinSvc.EXPECT().DeletePin(mock.Anything, uint(7)).Return(nil).Once()
+		mockUploadSvc.EXPECT().GetUploadByID(mock.Anything, uint(1)).Return(&models.Upload{
+			Model: gorm.Model{ID: 1}, UserID: 1, Size: 4096,
+		}, nil).Once()
 		mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, storageHashMatcher()).Return(nil).Once()
 
 		require.NoError(tb, siaSvc.DeleteAppAccount(ctx, appAccount.SiaAccountID, pk))
@@ -151,9 +155,20 @@ func TestDeleteAppAccount_ReleasesObjectPinWhenLastApp(t *testing.T) {
 			{Model: gorm.Model{ID: 11}, UserID: 1, UploadID: 11},
 		}, nil).Once()
 		mockPinSvc.EXPECT().DeletePin(mock.Anything, uint(11)).Return(nil).Once()
+		mockUploadSvc.EXPECT().GetUploadByID(mock.Anything, uint(11)).Return(&models.Upload{
+			Model: gorm.Model{ID: 11}, UserID: 1, Size: 0,
+		}, nil).Once()
 		mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, matchesObject).Return(nil).Once()
 
+		var unpinned int
+		core.Listen(ctx, event.EVENT_STORAGE_OBJECT_UNPINNED, func(e *core.CoreEvent[event.StorageObjectUnpinnedEvent]) error {
+			unpinned++
+			return nil
+		})
+
 		require.NoError(tb, siaSvc.DeleteAppAccount(ctx, appAccount.SiaAccountID, pk))
+
+		assert.Zero(tb, unpinned, "a virtual object pin has no storage usage to release")
 
 		mockPinSvc.AssertExpectations(tb)
 		mockUploadSvc.AssertExpectations(tb)
@@ -232,6 +247,9 @@ func TestDeleteAppAccount_KeepsUploadForOtherUserPins(t *testing.T) {
 			{Model: gorm.Model{ID: 9}, UserID: 2, UploadID: 2},
 		}, nil).Once()
 		mockPinSvc.EXPECT().DeletePin(mock.Anything, uint(7)).Return(nil).Once()
+		mockUploadSvc.EXPECT().GetUploadByID(mock.Anything, uint(1)).Return(&models.Upload{
+			Model: gorm.Model{ID: 1}, UserID: 1, Size: 4096,
+		}, nil).Once()
 
 		require.NoError(tb, siaSvc.DeleteAppAccount(ctx, appAccount.SiaAccountID, pk))
 

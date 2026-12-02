@@ -301,15 +301,28 @@ func (s *SiaService) deleteAppAccountLocal(ctx context.Context, appAccount siaDB
 
 	// The app's object pins are virtual per-user rows created by the object
 	// handler; drop them too unless another app of the user still has the
-	// object, otherwise the user keeps ghost pins and uploads.
-	for _, objectID := range objectIDs {
-		tracked, err := s.siaAccountTracksObject(ctx, appAccount.SiaAccountID, objectID)
-		if err != nil {
-			s.Logger().Error("failed to check object references; keeping pin",
-				zap.String("objectID", objectID), zap.Error(err))
-			continue
+	// object, otherwise the user keeps ghost pins and uploads. One query, so a
+	// large app does not turn deletion into per-object round trips.
+	stillTracked := make(map[string]bool)
+	if len(objectIDs) > 0 {
+		var trackedIDs []string
+		if err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+			return tx.WithContext(ctx).Model(&siaDB.SiaObject{}).
+				Joins("JOIN sia_app_accounts ON sia_app_accounts.id = sia_objects.sia_app_account_id").
+				Where("sia_app_accounts.sia_account_id = ? AND sia_app_accounts.deleted_at IS NULL", appAccount.SiaAccountID).
+				Where("sia_objects.object_id IN ?", objectIDs).
+				Distinct().
+				Pluck("sia_objects.object_id", &trackedIDs)
+		}); err != nil {
+			return fmt.Errorf("failed to list app account objects still tracked: %w", err)
 		}
-		if tracked {
+		for _, trackedID := range trackedIDs {
+			stillTracked[trackedID] = true
+		}
+	}
+
+	for _, objectID := range objectIDs {
+		if stillTracked[objectID] {
 			continue
 		}
 		storageHash, err := internal.NewSiaHash(objectID)
@@ -321,23 +334,6 @@ func (s *SiaService) deleteAppAccountLocal(ctx context.Context, appAccount siaDB
 	}
 
 	return nil
-}
-
-// siaAccountTracksObject reports whether any live app account of the Sia
-// account still has an object row for objectID.
-func (s *SiaService) siaAccountTracksObject(ctx context.Context, siaAccountID uint, objectID string) (bool, error) {
-	var count int64
-	err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
-		return tx.WithContext(ctx).Model(&siaDB.SiaObject{}).
-			Joins("JOIN sia_app_accounts ON sia_app_accounts.id = sia_objects.sia_app_account_id").
-			Where("sia_app_accounts.sia_account_id = ? AND sia_app_accounts.deleted_at IS NULL", siaAccountID).
-			Where("sia_objects.object_id = ?", objectID).
-			Count(&count)
-	})
-	if err != nil {
-		return false, fmt.Errorf("failed to count object references: %w", err)
-	}
-	return count > 0, nil
 }
 
 // siaAccountTracksSlab reports whether any live app account of the Sia account
@@ -379,6 +375,12 @@ func (s *SiaService) releaseUserPinAndUpload(ctx context.Context, userID uint, s
 			// The pin may still exist, so its upload must stay too.
 			remaining++
 			s.Logger().Error("failed to delete pin", zap.Uint("pinID", pin.ID), zap.Error(err))
+			continue
+		}
+		// Virtual object pins carry a zero-byte upload, so emitting for them
+		// records a no-op storage change. Skip them like the API path does.
+		upload, err := uploadSvc.GetUploadByID(ctx, pin.UploadID)
+		if err == nil && upload != nil && upload.Size == 0 {
 			continue
 		}
 		quota.EmitStorageObjectUnpinned(ctx, s.Context(), pin, "")
