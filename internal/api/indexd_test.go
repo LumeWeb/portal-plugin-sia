@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	pluginCore "go.lumeweb.com/portal-plugin-sia/core"
+	"go.lumeweb.com/portal-plugin-sia/internal"
 	"go.lumeweb.com/portal-plugin-sia/internal/db"
 	siaMocks "go.lumeweb.com/portal-plugin-sia/internal/testing/mocks"
 	"go.lumeweb.com/portal/core"
@@ -23,6 +24,7 @@ import (
 	indexdApp "go.sia.tech/indexd/api/app"
 	"go.sia.tech/indexd/sharing"
 	"go.sia.tech/indexd/slabs"
+	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
 
@@ -222,6 +224,45 @@ func TestPruneSlabs_DefaultsToIndexdWindow(t *testing.T) {
 		resp := helper.makeSignedRequest(http.MethodPost, "/slabs/prune", sk, nil)
 		assert.Equal(t, http.StatusNoContent, resp.Code)
 	}, TestOptions)
+}
+
+// TestSlabPinRecords_PerSlabSizes covers the ledger side of batch pinning:
+// each pinned slab gets its own record, sized from its own params rather than
+// the batch total, and repeat pins of one slab collapse to a single record
+// (indexd keeps one association per account and slab).
+func TestSlabPinRecords_PerSlabSizes(t *testing.T) {
+	batch := twoSlabBatch(t)
+	paramsByID := slabPinParamsByID(batch)
+
+	slabIDs := []slabs.SlabID{batch[0].Digest(), batch[1].Digest(), batch[0].Digest()}
+	records := slabPinRecords(paramsByID, slabIDs, zap.NewNop())
+
+	require.Len(t, records, 2, "one record per distinct slab, not per requested pin")
+
+	for i, record := range records {
+		param := batch[i]
+
+		expectedHash, err := internal.NewSiaHash(param.Digest().String())
+		require.NoError(t, err)
+
+		assert.Equal(t, expectedHash.Multihash(), record.storageHash.Multihash())
+		assert.Equal(t, pluginCore.MimeTypeSiaSlab, record.mimeType)
+		assert.Equal(t, param.DataSize(), record.size)
+		assert.Equal(t, uint64(param.MinShards), record.metadata.MinShards)
+		assert.Equal(t, uint64(len(param.Sectors)), record.metadata.TotalSectors)
+		assert.Equal(t, param.DataSize(), record.metadata.DataSize)
+		assert.Equal(t, param.Size(), record.metadata.TotalSize)
+	}
+}
+
+// TestSlabPinRecords_SkipsUnknownSlab makes sure a reported slab we cannot size
+// is left out of billing instead of being billed with a guessed size.
+func TestSlabPinRecords_SkipsUnknownSlab(t *testing.T) {
+	paramsByID := slabPinParamsByID(twoSlabBatch(t))
+
+	records := slabPinRecords(paramsByID, []slabs.SlabID{slabs.SlabID(newTestHash256(0xFF))}, zap.NewNop())
+
+	assert.Empty(t, records)
 }
 
 // TestUnpinSlab_ReleasesOnlyThatSlab checks that deleting one slab from a

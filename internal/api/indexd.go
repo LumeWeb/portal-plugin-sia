@@ -18,7 +18,6 @@ import (
 	"go.lumeweb.com/portal-plugin-sia/internal/quota"
 	core "go.lumeweb.com/portal/core"
 	"go.lumeweb.com/portal/db/models"
-	"go.sia.tech/core/rhp/v4"
 	"go.sia.tech/core/types"
 	indexdAPI "go.sia.tech/indexd/api"
 	"go.sia.tech/indexd/slabs"
@@ -26,10 +25,15 @@ import (
 	"gorm.io/datatypes"
 )
 
-type pinResponseParser func(*responseRecorder) (pinResult, error)
+type pinResponseParser func(*responseRecorder) ([]pinRecord, error)
 
-type pinResult struct {
+// pinRecord is a single billing entry: one upload row, one pin row and one
+// storage usage event. A batch POST /slabs produces one record per slab,
+// because indexd stores, accounts for and unpins slabs one ID at a time.
+type pinRecord struct {
 	storageHash core.StorageHash
+	mimeType    string
+	size        uint64
 	metadata    quotaCore.SlabMetadata
 }
 
@@ -44,7 +48,10 @@ func (a *API) alreadyPinned(ctx context.Context, hash core.StorageHash, userID u
 	return pinned
 }
 
-func (a *API) pinAndRecord(c echo.Context, dataSize uint64, mimeType string, knownHash core.StorageHash, parseResponse pinResponseParser) error {
+// pinAndRecord proxies a pin request to indexd and records local billing for
+// what indexd confirmed as pinned. dataSize is the pre-flight quota size for the
+// whole request; the per-record sizes come from parseResponse.
+func (a *API) pinAndRecord(c echo.Context, dataSize uint64, knownHash core.StorageHash, parseResponse pinResponseParser) error {
 	userID, err := mcontext.GetUserID(c)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusUnauthorized, "unauthorized")
@@ -83,58 +90,87 @@ func (a *API) pinAndRecord(c echo.Context, dataSize uint64, mimeType string, kno
 		return nil
 	}
 
-	pr, err := parseResponse(recorder)
+	records, err := parseResponse(recorder)
 	if err != nil {
 		quota.ReleaseReservations(result)
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
 	}
 
-	if a.alreadyPinned(ctx, pr.storageHash, userID) {
-		quota.ReleaseReservations(result)
-		return nil
+	var recordErr error
+	recorded := 0
+	for _, rec := range records {
+		if a.alreadyPinned(ctx, rec.storageHash, userID) {
+			continue
+		}
+
+		// The reservation covers the whole request. The first pin we record
+		// commits it: the quota service releases the reservation and records
+		// that pin's usage in one step.
+		var passReservationID *string
+		if recorded == 0 {
+			passReservationID = reservationID
+		}
+
+		if err := a.recordPin(c, userID, rec, passReservationID); err != nil {
+			a.Logger().Error("failed to record pin",
+				zap.String("hash", rec.storageHash.String()),
+				zap.Error(err))
+			if recordErr == nil {
+				recordErr = echo.NewHTTPError(http.StatusInternalServerError, "failed to record pin")
+			}
+			continue
+		}
+		recorded++
 	}
 
-	metadataJSON, err := quotaCore.EncodeSlabMetadata(datatypes.JSON{}, pr.metadata)
-	if err != nil {
-		a.Logger().Error("failed to encode slab metadata", zap.Error(err))
+	if recorded == 0 {
+		// Nothing was billed, so nothing may consume the reservation.
 		quota.ReleaseReservations(result)
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to encode metadata")
+	} else if err := quota.EnforceFundingTarget(core.DetachContext(ctx), a.Context(), userID); err != nil {
+		a.Logger().Error("failed to enforce funding target", zap.Error(err))
+	}
+
+	return recordErr
+}
+
+// recordPin persists the upload and pin rows for one pinned object or slab and
+// emits the storage usage event that bills it. reservationID is set only when
+// this pin is the one committing the request's quota reservation.
+func (a *API) recordPin(c echo.Context, userID uint, rec pinRecord, reservationID *string) error {
+	ctx := c.Request().Context()
+
+	metadataJSON, err := quotaCore.EncodeSlabMetadata(datatypes.JSON{}, rec.metadata)
+	if err != nil {
+		return fmt.Errorf("failed to encode slab metadata: %w", err)
 	}
 
 	upload := &models.Upload{
 		UserID:     userID,
-		Hash:       pr.storageHash.Multihash(),
-		CIDType:    pr.storageHash.CIDType(),
-		MimeType:   mimeType,
+		Hash:       rec.storageHash.Multihash(),
+		CIDType:    rec.storageHash.CIDType(),
+		MimeType:   rec.mimeType,
 		Protocol:   internal.ProtocolName,
-		Size:       dataSize,
+		Size:       rec.size,
 		Metadata:   metadataJSON,
 		UploaderIP: c.RealIP(),
 	}
 
 	if err := a.uploadSvc.SaveUpload(ctx, upload); err != nil {
-		a.Logger().Error("failed to save upload", zap.Error(err))
-		quota.ReleaseReservations(result)
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to record upload")
+		return fmt.Errorf("failed to save upload: %w", err)
 	}
 
-	pinSvc := a.pinSvc
-	pin := &models.Pin{
+	createdPin, err := a.pinSvc.CreatePin(ctx, &models.Pin{
 		UserID:   userID,
 		UploadID: upload.ID,
-	}
-	createdPin, err := pinSvc.CreatePin(ctx, pin, nil)
+	}, nil)
 	if err != nil {
-		a.Logger().Error("failed to create pin", zap.Error(err))
-	} else {
-		// Skip storage event for virtual object pins (dataSize=0).
-		// Storage is tracked via the slab pin, not the object pin.
-		if dataSize > 0 {
-			quota.EmitStorageObjectPinned(ctx, a.Context(), createdPin, c.RealIP(), reservationID)
-		}
-		if err := quota.EnforceFundingTarget(core.DetachContext(ctx), a.Context(), userID); err != nil {
-			a.Logger().Error("failed to enforce funding target", zap.Error(err))
-		}
+		return fmt.Errorf("failed to create pin: %w", err)
+	}
+
+	// Objects are virtual (size=0): their pins must not move storage usage.
+	// Storage is tracked by the slab pins that hold the real data.
+	if rec.size > 0 {
+		quota.EmitStorageObjectPinned(ctx, a.Context(), createdPin, c.RealIP(), reservationID)
 	}
 
 	return nil
@@ -160,25 +196,22 @@ func (a *API) pinSlabHandler(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest, "invalid request body")
 	}
 
-	var totalDataSize, totalTotalSize uint64
-	var totalMinShards uint64
-	var totalSectors uint64
+	// indexd pins each param as its own slab and dedupes repeat pins of the
+	// same slab for an account, so this map is the set of slabs the request
+	// pins - and the quota pre-check has to cover that set, once.
+	paramsByID := slabPinParamsByID(params)
 
-	for _, sp := range params {
-		dataSize := uint64(sp.MinShards) * uint64(rhp.SectorSize)
-		sectorCount := len(sp.Sectors)
-		totalDataSize += dataSize
-		totalTotalSize += uint64(sectorCount) * uint64(rhp.SectorSize)
-		totalMinShards += uint64(sp.MinShards)
-		totalSectors += uint64(sectorCount)
+	var totalDataSize uint64
+	for _, sp := range paramsByID {
+		totalDataSize += sp.DataSize()
 	}
 
 	c.Request().Body = io.NopCloser(bytes.NewReader(body))
 
-	err = a.pinAndRecord(c, totalDataSize, pluginCore.MimeTypeSiaSlab, nil, func(recorder *responseRecorder) (pinResult, error) {
+	err = a.pinAndRecord(c, totalDataSize, nil, func(recorder *responseRecorder) ([]pinRecord, error) {
 		var slabIDs []slabs.SlabID
 		if err := json.Unmarshal(recorder.body.Bytes(), &slabIDs); err != nil || len(slabIDs) == 0 {
-			return pinResult{}, fmt.Errorf("failed to parse slab ID from response")
+			return nil, fmt.Errorf("failed to parse slab IDs from response")
 		}
 
 		if appAccountID, ok := getSiaAppAccountID(c); ok {
@@ -189,20 +222,7 @@ func (a *API) pinSlabHandler(c echo.Context) error {
 			}
 		}
 
-		storageHash, err := internal.NewSiaHash(slabIDs[0].String())
-		if err != nil {
-			return pinResult{}, fmt.Errorf("invalid slab ID: %w", err)
-		}
-
-		return pinResult{
-			storageHash: storageHash,
-			metadata: quotaCore.SlabMetadata{
-				MinShards:    totalMinShards,
-				TotalSectors: totalSectors,
-				DataSize:     totalDataSize,
-				TotalSize:    totalTotalSize,
-			},
-		}, nil
+		return slabPinRecords(paramsByID, slabIDs, a.Logger().Logger), nil
 	})
 
 	if err != nil {
@@ -212,6 +232,60 @@ func (a *API) pinSlabHandler(c echo.Context) error {
 
 	PinSlabTotal.WithLabelValues(LabelStatusSuccess).Inc()
 	return nil
+}
+
+// slabPinParamsByID indexes pin params by the slab ID indexd derives for them.
+// indexd keys a pinned slab on that digest and keeps one association per
+// account and slab, so duplicate params in a batch are still a single slab.
+func slabPinParamsByID(params []slabs.SlabPinParams) map[slabs.SlabID]slabs.SlabPinParams {
+	byID := make(map[slabs.SlabID]slabs.SlabPinParams, len(params))
+	for _, sp := range params {
+		byID[sp.Digest()] = sp
+	}
+	return byID
+}
+
+// slabPinRecords builds one billing record per slab indexd reported as pinned.
+// Each record is sized from its own params (MinShards*SectorSize of data across
+// len(Sectors) sectors), never from the batch total, so it stays correct when
+// indexd unpins slabs individually. A reported slab ID that matches no request
+// param is skipped: preferring a guess at its size would bill the wrong bytes.
+func slabPinRecords(paramsByID map[slabs.SlabID]slabs.SlabPinParams, slabIDs []slabs.SlabID, logger *zap.Logger) []pinRecord {
+	records := make([]pinRecord, 0, len(slabIDs))
+	seen := make(map[slabs.SlabID]struct{}, len(slabIDs))
+
+	for _, id := range slabIDs {
+		if _, duplicate := seen[id]; duplicate {
+			continue
+		}
+		seen[id] = struct{}{}
+
+		sp, ok := paramsByID[id]
+		if !ok {
+			logger.Error("pinned slab has no matching pin params", zap.String("slabID", id.String()))
+			continue
+		}
+
+		storageHash, err := internal.NewSiaHash(id.String())
+		if err != nil {
+			logger.Error("invalid slab ID in pin response", zap.String("slabID", id.String()), zap.Error(err))
+			continue
+		}
+
+		records = append(records, pinRecord{
+			storageHash: storageHash,
+			mimeType:    pluginCore.MimeTypeSiaSlab,
+			size:        sp.DataSize(),
+			metadata: quotaCore.SlabMetadata{
+				MinShards:    uint64(sp.MinShards),
+				TotalSectors: uint64(len(sp.Sectors)),
+				DataSize:     sp.DataSize(),
+				TotalSize:    sp.Size(),
+			},
+		})
+	}
+
+	return records
 }
 
 func (a *API) pinObjectHandler(c echo.Context) error {
@@ -244,7 +318,7 @@ func (a *API) pinObjectHandler(c echo.Context) error {
 	// Objects are virtual: they reference slabs that hold the real data.
 	// Storage quota is tracked via the slab pin, not the object pin.
 	// Record 0 bytes to avoid double-counting.
-	err = a.pinAndRecord(c, 0, pluginCore.MimeTypeSiaObject, objectHash, func(recorder *responseRecorder) (pinResult, error) {
+	err = a.pinAndRecord(c, 0, objectHash, func(recorder *responseRecorder) ([]pinRecord, error) {
 		// Register object and its slab relationships after successful proxy
 		if appAccountID, ok := getSiaAppAccountID(c); ok {
 			slabIDs := make([]string, 0, len(req.Slabs))
@@ -260,7 +334,7 @@ func (a *API) pinObjectHandler(c echo.Context) error {
 
 		objectStorageHash, innerErr := internal.NewSiaHash(req.ID.String())
 		if innerErr != nil {
-			return pinResult{}, fmt.Errorf("invalid object ID: %w", innerErr)
+			return nil, fmt.Errorf("invalid object ID: %w", innerErr)
 		}
 
 		totalDataSize := uint64(0)
@@ -268,15 +342,17 @@ func (a *API) pinObjectHandler(c echo.Context) error {
 			totalDataSize += uint64(slab.Length)
 		}
 
-		return pinResult{
+		return []pinRecord{{
 			storageHash: objectStorageHash,
+			mimeType:    pluginCore.MimeTypeSiaObject,
+			size:        0,
 			metadata: quotaCore.SlabMetadata{
 				MinShards:    0,
 				TotalSectors: uint64(len(req.Slabs)),
 				DataSize:     totalDataSize,
 				TotalSize:    totalDataSize,
 			},
-		}, nil
+		}}, nil
 	})
 
 	if err != nil {
