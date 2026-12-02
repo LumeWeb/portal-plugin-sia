@@ -1,8 +1,10 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -278,7 +280,14 @@ func TestUnpinSlab_ReleasesOnlyThatSlab(t *testing.T) {
 		// expectations for the same calls, and the first matching expectation
 		// wins.
 		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
-		mockPinSvc.EXPECT().GetPinByHash(mock.Anything, storageHashMatcher(), TestUserID).
+
+		// Match the slab's own hash: a loose matcher would pass even if the
+		// handler looked up a different slab's pin.
+		expectedHash, err := internal.NewSiaHash(param.Digest().String())
+		require.NoError(tb, err)
+		mockPinSvc.EXPECT().GetPinByHash(mock.Anything, mock.MatchedBy(func(h core.StorageHash) bool {
+			return h != nil && bytes.Equal(h.Multihash(), expectedHash.Multihash())
+		}), TestUserID).
 			Return(&models.Pin{
 				Model:    gorm.Model{ID: 7},
 				UserID:   TestUserID,
@@ -313,6 +322,31 @@ func TestUnpinSlab_ReleasesOnlyThatSlab(t *testing.T) {
 		assert.Equal(t, uint(7), deletedPinID, "unpin must remove only this slab's pin")
 		require.NotNil(t, unpinnedPin, "unpinning a slab must release its storage usage")
 		assert.Equal(t, uint(7), unpinnedPin.UploadID)
+	}, TestOptions)
+}
+
+// TestPinSlab_RecordFailureKeepsUpstreamResponse: the proxied response is
+// already streamed to the client when a record fails, so returning an error
+// there appends error JSON to a committed 200 and breaks the client's parse.
+func TestPinSlab_RecordFailureKeepsUpstreamResponse(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		helper := newMockHelper(t, ctx)
+
+		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
+		mockUploadSvc.EXPECT().SaveUpload(mock.Anything, mock.Anything).Return(errors.New("db down"))
+
+		sk, _ := helper.setupSignedAccount()
+		params := newTestSlabPinParams(t)
+
+		resp := helper.makeSignedRequest(http.MethodPost, "/slabs", sk,
+			mustMarshalJSON(t, []slabs.SlabPinParams{params}))
+
+		assert.Equal(t, http.StatusOK, resp.Code)
+
+		var slabIDs []slabs.SlabID
+		require.NoError(tb, json.Unmarshal(resp.Body.Bytes(), &slabIDs),
+			"a failed record must not append an error body to the proxied response")
+		assert.Len(t, slabIDs, 1)
 	}, TestOptions)
 }
 

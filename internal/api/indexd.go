@@ -96,7 +96,6 @@ func (a *API) pinAndRecord(c echo.Context, dataSize uint64, knownHash core.Stora
 		return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
 	}
 
-	var recordErr error
 	recorded := 0
 	for _, rec := range records {
 		if a.alreadyPinned(ctx, rec.storageHash, userID) {
@@ -111,13 +110,13 @@ func (a *API) pinAndRecord(c echo.Context, dataSize uint64, knownHash core.Stora
 			passReservationID = reservationID
 		}
 
+		// The response is already streamed to the client at this point, so a
+		// failure here is logged, never returned: an error would rely on Echo
+		// ignoring writes after the response is committed.
 		if err := a.recordPin(c, userID, rec, passReservationID); err != nil {
 			a.Logger().Error("failed to record pin",
 				zap.String("hash", rec.storageHash.String()),
 				zap.Error(err))
-			if recordErr == nil {
-				recordErr = echo.NewHTTPError(http.StatusInternalServerError, "failed to record pin")
-			}
 			continue
 		}
 		recorded++
@@ -130,7 +129,7 @@ func (a *API) pinAndRecord(c echo.Context, dataSize uint64, knownHash core.Stora
 		a.Logger().Error("failed to enforce funding target", zap.Error(err))
 	}
 
-	return recordErr
+	return nil
 }
 
 // recordPin persists the upload and pin rows for one pinned object or slab and
