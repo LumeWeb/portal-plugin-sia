@@ -187,6 +187,22 @@ func TestPruneSlabs_ForwardsBeforeCutoff(t *testing.T) {
 
 // TestPruneSlabs_DefaultsToIndexdWindow checks that a prune without 'before'
 // mirrors indexd's default 72h window instead of pruning everything orphaned.
+// TestPruneSlabs_UnparseableBeforeSkipsLocalPrune: indexd rejects a bad
+// 'before' itself. Guessing a local cutoff for a value we cannot read could
+// prune slabs indexd kept, so the local mirror stays out of it.
+func TestPruneSlabs_UnparseableBeforeSkipsLocalPrune(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		helper := newMockHelper(t, ctx)
+		sk, _ := helper.setupSignedAccount()
+
+		resp := helper.makeSignedRequest(http.MethodPost, "/slabs/prune?before=not-a-time", sk, nil)
+		assert.Equal(t, http.StatusNoContent, resp.Code)
+
+		mockSiaService := core.GetService[*siaMocks.MockSiaService](ctx, pluginCore.SIA_SERVICE)
+		mockSiaService.AssertNotCalled(tb, "PruneSlabsBefore", mock.Anything, mock.Anything, mock.Anything)
+	}, TestOptions)
+}
+
 func TestPruneSlabs_DefaultsToIndexdWindow(t *testing.T) {
 	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		helper := newMockHelper(t, ctx)

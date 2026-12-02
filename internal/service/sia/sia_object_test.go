@@ -343,6 +343,34 @@ func TestPruneSlabsBefore_OldOrphan_DeletesPinAndUpload(t *testing.T) {
 	}, TestOptions)
 }
 
+// TestPruneSlabsBefore_ZeroCutoffStaysZero: a caller-supplied zero cutoff must
+// not be widened to indexd's default window, or the mirror prunes slabs indexd
+// kept.
+func TestPruneSlabsBefore_ZeroCutoffStaysZero(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
+
+		account, err := siaSvc.RegisterAccount(ctx, 1)
+		require.NoError(tb, err)
+
+		appAccount, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
+		require.NoError(tb, err)
+
+		slabID := generateSlabID()
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, slabID))
+		backdateSlab(tb, ctx, slabID, 100*time.Hour)
+
+		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
+
+		require.NoError(tb, siaSvc.PruneSlabsBefore(ctx, appAccount.ID, time.Time{}))
+
+		slabs, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount.ID)
+		require.NoError(tb, err)
+		assert.Len(tb, slabs, 1)
+		mockPinSvc.AssertNotCalled(tb, "DeletePin", mock.Anything, mock.Anything)
+	}, TestOptions)
+}
+
 func TestPruneSlabsBefore_KeepsReferencedOldSlab(t *testing.T) {
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
