@@ -811,40 +811,119 @@ func (s *SiaService) RegisterObject(ctx context.Context, siaAppAccountID uint, o
 	defer span.End()
 
 	return db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
-		// Create/update object record (finding existing first by composite key)
-		var siaObject siaDB.SiaObject
-		result := tx.Where("sia_app_account_id = ? AND object_id = ? AND deleted_at IS NULL", siaAppAccountID, objectID).First(&siaObject)
-		if result.Error != nil {
-			// Need to create a new object
-			siaObject = siaDB.SiaObject{
-				SiaAppAccountID: siaAppAccountID,
-				ObjectID:        objectID,
-			}
-			if err := tx.Create(&siaObject).Error; err != nil {
-				return tx
-			}
+		// Create/update object record, reviving a soft-deleted one: the composite
+		// key is unique, so a plain insert would collide with the tombstone left
+		// by DeleteObject and the object would lose its slab edges.
+		siaObject, _, err := findOrRepairObject(ctx, tx, siaAppAccountID, objectID)
+		if err != nil {
+			tx.AddError(err)
+			return tx
 		}
 
 		// Resolve slab IDs to SiaSlab records and create join entries
 		for _, slabID := range slabIDs {
-			var slab siaDB.SiaSlab
-			if err := tx.Where("sia_app_account_id = ? AND slab_id = ? AND deleted_at IS NULL", siaAppAccountID, slabID).First(&slab).Error; err != nil {
-				// Slab doesn't exist for this app account yet, shouldn't happen but skip
-				continue
+			slab, repaired, err := findOrRepairSlab(ctx, tx, siaAppAccountID, slabID)
+			if err != nil {
+				tx.AddError(err)
+				return tx
+			}
+			if repaired {
+				s.Logger().Warn("registered missing slab row for object",
+					zap.String("objectID", objectID),
+					zap.String("slabID", slabID),
+					zap.Uint("appAccountID", siaAppAccountID))
 			}
 
-			// Create join record with conflict handling
-			tx.Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "sia_object_id"}, {Name: "sia_slab_id"}},
-				DoNothing: true,
+			// Create the join record, reviving it if an earlier delete left a
+			// soft-deleted row for the same pair.
+			if err := tx.WithContext(ctx).Clauses(clause.OnConflict{
+				Columns: []clause.Column{{Name: "sia_object_id"}, {Name: "sia_slab_id"}},
+				DoUpdates: clause.Assignments(map[string]interface{}{
+					"updated_at": time.Now(),
+					"deleted_at": nil,
+				}),
 			}).Create(&siaDB.SiaObjectSlab{
 				SiaObjectID: siaObject.ID,
 				SiaSlabID:   slab.ID,
-			})
+			}).Error; err != nil {
+				tx.AddError(err)
+				return tx
+			}
 		}
 
 		return tx
 	})
+}
+
+// findOrRepairObject returns the app account's live object row for objectID,
+// reviving a soft-deleted row or creating one. RegisterObject runs after every
+// successful pin, so an object that was deleted and pinned again must come back
+// instead of colliding with its tombstone.
+func findOrRepairObject(ctx context.Context, tx *gorm.DB, siaAppAccountID uint, objectID string) (*siaDB.SiaObject, bool, error) {
+	var siaObject siaDB.SiaObject
+	err := tx.WithContext(ctx).
+		Where("sia_app_account_id = ? AND object_id = ? AND deleted_at IS NULL", siaAppAccountID, objectID).
+		First(&siaObject).Error
+	if err == nil {
+		return &siaObject, false, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, false, err
+	}
+
+	if err := tx.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "sia_app_account_id"}, {Name: "object_id"}},
+		DoUpdates: clause.Assignments(map[string]interface{}{
+			"updated_at": time.Now(),
+			"deleted_at": nil,
+		}),
+	}).Create(&siaDB.SiaObject{
+		SiaAppAccountID: siaAppAccountID,
+		ObjectID:        objectID,
+	}).Error; err != nil {
+		return nil, false, err
+	}
+
+	if err := tx.WithContext(ctx).
+		Where("sia_app_account_id = ? AND object_id = ? AND deleted_at IS NULL", siaAppAccountID, objectID).
+		First(&siaObject).Error; err != nil {
+		return nil, false, err
+	}
+	return &siaObject, true, nil
+}
+
+// findOrRepairSlab returns the app account's live slab row for slabID, creating
+// it when the mirror has no live row. indexd only accepts objects that reference
+// slabs the app pins, so a missing row means the mirror is behind, not that the
+// edge is bogus. The row is repaired because dropping the edge would let a later
+// unpin free data this object still references.
+func findOrRepairSlab(ctx context.Context, tx *gorm.DB, siaAppAccountID uint, slabID string) (*siaDB.SiaSlab, bool, error) {
+	var slab siaDB.SiaSlab
+	err := tx.WithContext(ctx).Where("sia_app_account_id = ? AND slab_id = ? AND deleted_at IS NULL", siaAppAccountID, slabID).First(&slab).Error
+	if err == nil {
+		return &slab, false, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, false, err
+	}
+
+	if err := tx.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "sia_app_account_id"}, {Name: "slab_id"}},
+		DoUpdates: clause.Assignments(map[string]interface{}{
+			"updated_at": time.Now(),
+			"deleted_at": nil,
+		}),
+	}).Create(&siaDB.SiaSlab{
+		SiaAppAccountID: siaAppAccountID,
+		SlabID:          slabID,
+	}).Error; err != nil {
+		return nil, false, err
+	}
+
+	if err := tx.WithContext(ctx).Where("sia_app_account_id = ? AND slab_id = ? AND deleted_at IS NULL", siaAppAccountID, slabID).First(&slab).Error; err != nil {
+		return nil, false, err
+	}
+	return &slab, true, nil
 }
 
 // DeleteObject deletes an object and its slab relationships for a given app account
