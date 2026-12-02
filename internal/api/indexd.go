@@ -63,16 +63,17 @@ func (a *API) pinAndRecord(c echo.Context, dataSize uint64, knownHash core.Stora
 
 	ctx := c.Request().Context()
 
-	if knownHash != nil && a.alreadyPinned(ctx, knownHash, userID) {
-		a.proxyHandler(c)
-		return false, nil
-	}
+	// A re-pin by the same user is still proxied and mirrored: indexd and the
+	// mirror are per app key, so another app pinning the same hash still needs
+	// its own object->slab edges even though the user's pin already exists.
+	// Only the duplicate upload/pin and its quota reservation are skipped.
+	alreadyRecorded := knownHash != nil && a.alreadyPinned(ctx, knownHash, userID)
 
 	// Objects are virtual (dataSize=0): skip quota check and event emission.
 	// Storage is tracked via the slab pin, not the object pin.
 	var result *quotaCore.QuotaCheckResult
 	var reservationID *string
-	if dataSize > 0 {
+	if dataSize > 0 && !alreadyRecorded {
 		result, err = quota.CheckWithReservation(ctx, a.Context(), quota.CheckTypeStorage, userID, dataSize, quota.CheckStorageQuota)
 		if err != nil {
 			return false, echo.NewHTTPError(http.StatusPaymentRequired, err.Error())

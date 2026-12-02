@@ -625,24 +625,67 @@ func (s *SiaService) RegisterObject(ctx context.Context, siaAppAccountID uint, o
 
 		// Resolve slab IDs to SiaSlab records and create join entries
 		for _, slabID := range slabIDs {
-			var slab siaDB.SiaSlab
-			if err := tx.Where("sia_app_account_id = ? AND slab_id = ? AND deleted_at IS NULL", siaAppAccountID, slabID).First(&slab).Error; err != nil {
-				// Slab doesn't exist for this app account yet, shouldn't happen but skip
-				continue
+			slab, repaired, err := findOrRepairSlab(tx, siaAppAccountID, slabID)
+			if err != nil {
+				tx.AddError(err)
+				return tx
+			}
+			if repaired {
+				s.Logger().Warn("registered missing slab row for object",
+					zap.String("objectID", objectID),
+					zap.String("slabID", slabID),
+					zap.Uint("appAccountID", siaAppAccountID))
 			}
 
 			// Create join record with conflict handling
-			tx.Clauses(clause.OnConflict{
+			if err := tx.Clauses(clause.OnConflict{
 				Columns:   []clause.Column{{Name: "sia_object_id"}, {Name: "sia_slab_id"}},
 				DoNothing: true,
 			}).Create(&siaDB.SiaObjectSlab{
 				SiaObjectID: siaObject.ID,
 				SiaSlabID:   slab.ID,
-			})
+			}).Error; err != nil {
+				tx.AddError(err)
+				return tx
+			}
 		}
 
 		return tx
 	})
+}
+
+// findOrRepairSlab returns the app account's live slab row for slabID, creating
+// it when the mirror has no live row. indexd only accepts objects that reference
+// slabs the app pins, so a missing row means the mirror is behind, not that the
+// edge is bogus. The row is repaired because dropping the edge would let a later
+// unpin free data this object still references.
+func findOrRepairSlab(tx *gorm.DB, siaAppAccountID uint, slabID string) (*siaDB.SiaSlab, bool, error) {
+	var slab siaDB.SiaSlab
+	err := tx.Where("sia_app_account_id = ? AND slab_id = ? AND deleted_at IS NULL", siaAppAccountID, slabID).First(&slab).Error
+	if err == nil {
+		return &slab, false, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, false, err
+	}
+
+	if err := tx.Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "sia_app_account_id"}, {Name: "slab_id"}},
+		DoUpdates: clause.Assignments(map[string]interface{}{
+			"updated_at": time.Now(),
+			"deleted_at": nil,
+		}),
+	}).Create(&siaDB.SiaSlab{
+		SiaAppAccountID: siaAppAccountID,
+		SlabID:          slabID,
+	}).Error; err != nil {
+		return nil, false, err
+	}
+
+	if err := tx.Where("sia_app_account_id = ? AND slab_id = ? AND deleted_at IS NULL", siaAppAccountID, slabID).First(&slab).Error; err != nil {
+		return nil, false, err
+	}
+	return &slab, true, nil
 }
 
 // DeleteObject deletes an object and its slab relationships for a given app account
