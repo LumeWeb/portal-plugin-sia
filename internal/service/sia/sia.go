@@ -609,18 +609,13 @@ func (s *SiaService) RegisterObject(ctx context.Context, siaAppAccountID uint, o
 	defer span.End()
 
 	return db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
-		// Create/update object record (finding existing first by composite key)
-		var siaObject siaDB.SiaObject
-		result := tx.WithContext(ctx).Where("sia_app_account_id = ? AND object_id = ? AND deleted_at IS NULL", siaAppAccountID, objectID).First(&siaObject)
-		if result.Error != nil {
-			// Need to create a new object
-			siaObject = siaDB.SiaObject{
-				SiaAppAccountID: siaAppAccountID,
-				ObjectID:        objectID,
-			}
-			if err := tx.WithContext(ctx).Create(&siaObject).Error; err != nil {
-				return tx
-			}
+		// Create/update object record, reviving a soft-deleted one: the composite
+		// key is unique, so a plain insert would collide with the tombstone left
+		// by DeleteObject and the object would lose its slab edges.
+		siaObject, _, err := findOrRepairObject(ctx, tx, siaAppAccountID, objectID)
+		if err != nil {
+			tx.AddError(err)
+			return tx
 		}
 
 		// Resolve slab IDs to SiaSlab records and create join entries
@@ -637,10 +632,14 @@ func (s *SiaService) RegisterObject(ctx context.Context, siaAppAccountID uint, o
 					zap.Uint("appAccountID", siaAppAccountID))
 			}
 
-			// Create join record with conflict handling
+			// Create the join record, reviving it if an earlier delete left a
+			// soft-deleted row for the same pair.
 			if err := tx.WithContext(ctx).Clauses(clause.OnConflict{
-				Columns:   []clause.Column{{Name: "sia_object_id"}, {Name: "sia_slab_id"}},
-				DoNothing: true,
+				Columns: []clause.Column{{Name: "sia_object_id"}, {Name: "sia_slab_id"}},
+				DoUpdates: clause.Assignments(map[string]interface{}{
+					"updated_at": time.Now(),
+					"deleted_at": nil,
+				}),
 			}).Create(&siaDB.SiaObjectSlab{
 				SiaObjectID: siaObject.ID,
 				SiaSlabID:   slab.ID,
@@ -652,6 +651,43 @@ func (s *SiaService) RegisterObject(ctx context.Context, siaAppAccountID uint, o
 
 		return tx
 	})
+}
+
+// findOrRepairObject returns the app account's live object row for objectID,
+// reviving a soft-deleted row or creating one. RegisterObject runs after every
+// successful pin, so an object that was deleted and pinned again must come back
+// instead of colliding with its tombstone.
+func findOrRepairObject(ctx context.Context, tx *gorm.DB, siaAppAccountID uint, objectID string) (*siaDB.SiaObject, bool, error) {
+	var siaObject siaDB.SiaObject
+	err := tx.WithContext(ctx).
+		Where("sia_app_account_id = ? AND object_id = ? AND deleted_at IS NULL", siaAppAccountID, objectID).
+		First(&siaObject).Error
+	if err == nil {
+		return &siaObject, false, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, false, err
+	}
+
+	if err := tx.WithContext(ctx).Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "sia_app_account_id"}, {Name: "object_id"}},
+		DoUpdates: clause.Assignments(map[string]interface{}{
+			"updated_at": time.Now(),
+			"deleted_at": nil,
+		}),
+	}).Create(&siaDB.SiaObject{
+		SiaAppAccountID: siaAppAccountID,
+		ObjectID:        objectID,
+	}).Error; err != nil {
+		return nil, false, err
+	}
+
+	if err := tx.WithContext(ctx).
+		Where("sia_app_account_id = ? AND object_id = ? AND deleted_at IS NULL", siaAppAccountID, objectID).
+		First(&siaObject).Error; err != nil {
+		return nil, false, err
+	}
+	return &siaObject, true, nil
 }
 
 // findOrRepairSlab returns the app account's live slab row for slabID, creating

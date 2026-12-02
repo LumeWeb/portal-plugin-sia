@@ -74,6 +74,54 @@ func TestRegisterObject_Idempotent(t *testing.T) {
 	}, TestOptions)
 }
 
+// TestRegisterObject_RevivesDeletedObject: DeleteObject soft deletes the object
+// and its edges, so pinning the same object again must revive those rows. The
+// composite keys are unique, so a plain insert would collide with the tombstone
+// and leave the object without its slab edges.
+func TestRegisterObject_RevivesDeletedObject(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
+
+		account, err := siaSvc.RegisterAccount(ctx, 1)
+		require.NoError(tb, err)
+
+		appAccount, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
+		require.NoError(tb, err)
+
+		slab1 := generateSlabID()
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, slab1))
+		require.NoError(tb, siaSvc.RegisterObject(ctx, appAccount.ID, "obj1", []string{slab1}))
+		require.NoError(tb, siaSvc.DeleteObject(ctx, appAccount.ID, "obj1"))
+
+		liveObjects := func() int64 {
+			var count int64
+			require.NoError(tb, ctx.DB().Model(&siaDB.SiaObject{}).
+				Where("sia_app_account_id = ? AND object_id = ?", appAccount.ID, "obj1").
+				Count(&count).Error)
+			return count
+		}
+		liveEdges := func() int64 {
+			var count int64
+			require.NoError(tb, ctx.DB().Model(&siaDB.SiaObjectSlab{}).
+				Where("deleted_at IS NULL").
+				Count(&count).Error)
+			return count
+		}
+
+		require.Zero(tb, liveObjects())
+		require.Zero(tb, liveEdges())
+
+		require.NoError(tb, siaSvc.RegisterObject(ctx, appAccount.ID, "obj1", []string{slab1}))
+
+		assert.Equal(tb, int64(1), liveObjects(), "the deleted object row must come back")
+		assert.Equal(tb, int64(1), liveEdges(), "the object must get its slab edge back")
+
+		orphaned, err := siaSvc.FindOrphanedSlabs(ctx, appAccount.ID)
+		require.NoError(tb, err)
+		assert.Empty(tb, orphaned)
+	}, TestOptions)
+}
+
 // TestRegisterObject_RepairsUnknownSlab: indexd accepted an object that
 // references a slab, so the app does pin that slab and the mirror is simply
 // behind. Dropping the edge would later let an unpin free data this object
