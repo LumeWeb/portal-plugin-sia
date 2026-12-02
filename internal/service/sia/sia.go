@@ -684,13 +684,14 @@ func (s *SiaService) findPrunableSlabs(ctx context.Context, siaAppAccountID uint
 	return s.findSlabIDs(ctx, siaAppAccountID, &before)
 }
 
-// slabObjectRefs is the subquery of slab rows that a live object references.
-func (s *SiaService) slabObjectRefs() *gorm.DB {
-	return s.DB().Model(&siaDB.SiaObjectSlab{}).
-		Select("sia_object_slabs.sia_slab_id").
-		Joins("JOIN sia_objects ON sia_objects.id = sia_object_slabs.sia_object_id AND sia_objects.deleted_at IS NULL").
-		Where("sia_object_slabs.deleted_at IS NULL")
-}
+// slabHasNoObjectRefs is the prunability predicate: no live object may
+// reference the slab. It is correlated on the slab row rather than a NOT IN
+// scan, so each check is an indexed lookup.
+const slabHasNoObjectRefs = `NOT EXISTS (
+	SELECT 1 FROM sia_object_slabs
+	JOIN sia_objects ON sia_objects.id = sia_object_slabs.sia_object_id AND sia_objects.deleted_at IS NULL
+	WHERE sia_object_slabs.sia_slab_id = sia_slabs.id AND sia_object_slabs.deleted_at IS NULL
+)`
 
 // deletePrunableSlab soft deletes the app account's slab row only while it is
 // still prunable, applying the same predicate as the scan. It reports whether
@@ -701,7 +702,7 @@ func (s *SiaService) deletePrunableSlab(ctx context.Context, siaAppAccountID uin
 		res := tx.
 			Where("sia_app_account_id = ? AND slab_id = ?", siaAppAccountID, slabID).
 			Where("updated_at < ?", before).
-			Where("id NOT IN (?)", s.slabObjectRefs()).
+			Where(slabHasNoObjectRefs).
 			Delete(&siaDB.SiaSlab{})
 		deleted = res.RowsAffected > 0
 		return res
@@ -715,12 +716,10 @@ func (s *SiaService) deletePrunableSlab(ctx context.Context, siaAppAccountID uin
 func (s *SiaService) findSlabIDs(ctx context.Context, siaAppAccountID uint, before *time.Time) ([]string, error) {
 	var orphanedSlabs []siaDB.SiaSlab
 
-	subQuery := s.slabObjectRefs()
-
 	err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
 		query := tx.
 			Where("sia_slabs.sia_app_account_id = ? AND sia_slabs.deleted_at IS NULL", siaAppAccountID).
-			Where("sia_slabs.id NOT IN (?)", subQuery)
+			Where(slabHasNoObjectRefs)
 		if before != nil {
 			query = query.Where("sia_slabs.updated_at < ?", *before)
 		}
