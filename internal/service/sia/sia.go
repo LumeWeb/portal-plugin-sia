@@ -522,9 +522,15 @@ func (s *SiaService) RegisterSlab(ctx context.Context, siaAppAccountID uint, sla
 	}
 
 	return db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+		// Slab rows are soft deleted, so a plain insert would collide with the
+		// deleted row and silently leave the slab untracked. Revive it instead,
+		// and refresh its age the way indexd's PinSlabs upsert does.
 		return tx.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "sia_app_account_id"}, {Name: "slab_id"}},
-			DoNothing: true,
+			Columns: []clause.Column{{Name: "sia_app_account_id"}, {Name: "slab_id"}},
+			DoUpdates: clause.Assignments(map[string]interface{}{
+				"updated_at": time.Now(),
+				"deleted_at": nil,
+			}),
 		}).Create(slab)
 	})
 }
@@ -547,6 +553,45 @@ func (s *SiaService) ListSlabsByAppAccount(ctx context.Context, siaAppAccountID 
 		return tx.Where("sia_app_account_id = ?", siaAppAccountID).Find(&slabs)
 	})
 	return slabs, err
+}
+
+// RetireSlab soft deletes this app account's slab row and reports whether any
+// other app account of the user still tracks the slab. Both happen in one
+// transaction: a Portal pin belongs to a user while an indexd pin belongs to an
+// app key, and a pin by another app that lands between the delete and the count
+// would otherwise be missed, releasing the user's pin while that app still
+// stores the data.
+func (s *SiaService) RetireSlab(ctx context.Context, userID uint, siaAppAccountID uint, slabID string) (bool, error) {
+	ctx, span := core.TraceMethod(ctx, "SiaService.RetireSlab")
+	defer span.End()
+
+	var stillTracked bool
+	err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+		if err := tx.Where("sia_app_account_id = ? AND slab_id = ?", siaAppAccountID, slabID).
+			Delete(&siaDB.SiaSlab{}).Error; err != nil {
+			tx.AddError(err)
+			return tx
+		}
+
+		var count int64
+		if err := tx.WithContext(ctx).Model(&siaDB.SiaSlab{}).
+			Joins("JOIN sia_app_accounts ON sia_app_accounts.id = sia_slabs.sia_app_account_id").
+			Joins("JOIN sia_accounts ON sia_accounts.id = sia_app_accounts.sia_account_id").
+			Where("sia_accounts.user_id = ?", userID).
+			Where("sia_app_accounts.deleted_at IS NULL").
+			Where("sia_slabs.slab_id = ?", slabID).
+			Count(&count).Error; err != nil {
+			tx.AddError(err)
+			return tx
+		}
+		stillTracked = count > 0
+		return tx
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to retire slab: %w", err)
+	}
+
+	return stillTracked, nil
 }
 
 func (s *SiaService) DeleteSlabsByAppAccount(ctx context.Context, siaAppAccountID uint) error {

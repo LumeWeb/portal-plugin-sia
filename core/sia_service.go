@@ -30,6 +30,9 @@ type SiaService interface {
 	UpdateFundTargetBytes(ctx context.Context, userID uint, fundTargetBytes uint64) error
 	RegisterSlab(ctx context.Context, siaAppAccountID uint, slabID string) error
 	DeleteSlab(ctx context.Context, siaAppAccountID uint, slabID string) error
+	// RetireSlab retires this app account's slab row and reports whether any
+	// other app account of the user still tracks the slab.
+	RetireSlab(ctx context.Context, userID uint, siaAppAccountID uint, slabID string) (bool, error)
 	ListSlabsByAppAccount(ctx context.Context, siaAppAccountID uint) ([]db.SiaSlab, error)
 	DeleteSlabsByAppAccount(ctx context.Context, siaAppAccountID uint) error
 
