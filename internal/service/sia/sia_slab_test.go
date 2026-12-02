@@ -53,6 +53,33 @@ func TestRegisterSlab_Idempotent(t *testing.T) {
 	}, TestOptions)
 }
 
+func TestRegisterSlab_RevivesAfterDelete(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
+
+		account, err := siaSvc.RegisterAccount(ctx, 1)
+		require.NoError(tb, err)
+
+		appAccount, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
+		require.NoError(tb, err)
+
+		slabID := generateSlabID()
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, slabID))
+		require.NoError(tb, siaSvc.DeleteSlab(ctx, appAccount.ID, slabID))
+
+		// Slab rows are soft deleted, so a plain insert would collide with the
+		// deleted row and silently leave the slab untracked. A re-pin after an
+		// unpin has to revive the row: otherwise its objects can never be
+		// linked again, and later unpins cannot tell that this app still has
+		// the data.
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, slabID))
+
+		slabs, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount.ID)
+		require.NoError(tb, err)
+		assert.Len(tb, slabs, 1)
+	}, TestOptions)
+}
+
 func TestRegisterSlab_DifferentSlabs(t *testing.T) {
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)

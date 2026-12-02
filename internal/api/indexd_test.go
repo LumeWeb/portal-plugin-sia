@@ -13,8 +13,9 @@ import (
 	siaMocks "go.lumeweb.com/portal-plugin-sia/internal/testing/mocks"
 	"go.lumeweb.com/portal/core"
 	coreTesting "go.lumeweb.com/portal/core/testing"
-	indexdApp "go.sia.tech/indexd/api/app"
+	coreMocks "go.lumeweb.com/portal/core/testing/mocks"
 	"go.sia.tech/core/types"
+	indexdApp "go.sia.tech/indexd/api/app"
 	"go.sia.tech/indexd/sharing"
 	"go.sia.tech/indexd/slabs"
 	"gorm.io/gorm"
@@ -53,6 +54,28 @@ func TestPinSlab_AuthError(t *testing.T) {
 		resp := helper.makeRequest(http.MethodPost, "/slabs", reqBody)
 
 		assert.Equal(t, http.StatusUnauthorized, resp.Code)
+	}, TestOptions)
+}
+
+// TestUnpinSlab_KeepsPinWhenOtherAppTracksSlab covers the pin/refcount mismatch:
+// a Portal pin belongs to a user, an indexd pin belongs to an app key. When the
+// user has a second app that still pins the same slab, unpinning through the
+// first app must not release the user's pin, the upload, or their quota.
+func TestUnpinSlab_KeepsPinWhenOtherAppTracksSlab(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		helper := newMockHelper(t, ctx)
+
+		sk, _ := helper.setupSignedAccount()
+		params := newTestSlabPinParams(t)
+
+		resp := helper.makeSignedRequest(http.MethodDelete, "/slabs/"+formatSlabID(params), sk, nil)
+		assert.Equal(t, http.StatusNoContent, resp.Code)
+
+		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
+		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
+
+		mockPinSvc.AssertNotCalled(tb, "DeletePin", mock.Anything, mock.Anything)
+		mockUploadSvc.AssertNotCalled(tb, "DeleteUpload", mock.Anything, mock.Anything)
 	}, TestOptions)
 }
 
