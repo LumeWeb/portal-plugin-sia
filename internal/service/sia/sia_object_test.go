@@ -2,11 +2,13 @@ package sia
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	pluginCore "go.lumeweb.com/portal-plugin-sia/core"
+	siaDB "go.lumeweb.com/portal-plugin-sia/internal/db"
 	"go.lumeweb.com/portal/core"
 	coreTesting "go.lumeweb.com/portal/core/testing"
 	coreMocks "go.lumeweb.com/portal/core/testing/mocks"
@@ -17,6 +19,15 @@ import (
 
 func generateTestPublicKey() types.PublicKey {
 	return types.GeneratePrivateKey().PublicKey()
+}
+
+// backdateSlab ages a local slab record so prune timelines can be tested
+// without sleeping. indexd uses slabs.pinned_at for the same purpose.
+func backdateSlab(tb coreTesting.TB, ctx coreTesting.TestContext, slabID string, age time.Duration) {
+	tb.Helper()
+	require.NoError(tb, ctx.DB().Model(&siaDB.SiaSlab{}).
+		Where("slab_id = ?", slabID).
+		UpdateColumn("updated_at", time.Now().Add(-age)).Error)
 }
 
 func TestRegisterObject_Success(t *testing.T) {
@@ -152,70 +163,6 @@ func TestDeleteObject_OnlyDeletesTarget(t *testing.T) {
 		require.NoError(tb, err)
 		assert.Contains(tb, orphaned, slab1)
 		assert.NotContains(tb, orphaned, slab2)
-	}, TestOptions)
-}
-
-func TestDeleteObjectsByAppAccount_Success(t *testing.T) {
-	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
-		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
-
-		account, err := siaSvc.RegisterAccount(ctx, 1)
-		require.NoError(tb, err)
-
-		appAccount, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
-		require.NoError(tb, err)
-
-		slab1 := generateSlabID()
-		slab2 := generateSlabID()
-		err = siaSvc.RegisterSlab(ctx, appAccount.ID, slab1)
-		require.NoError(tb, err)
-		err = siaSvc.RegisterSlab(ctx, appAccount.ID, slab2)
-		require.NoError(tb, err)
-
-		err = siaSvc.RegisterObject(ctx, appAccount.ID, "obj1", []string{slab1})
-		require.NoError(tb, err)
-		err = siaSvc.RegisterObject(ctx, appAccount.ID, "obj2", []string{slab2})
-		require.NoError(tb, err)
-
-		err = siaSvc.DeleteObjectsByAppAccount(ctx, appAccount.ID)
-		require.NoError(tb, err)
-
-		orphaned, err := siaSvc.FindOrphanedSlabs(ctx, appAccount.ID)
-		require.NoError(tb, err)
-		assert.Len(tb, orphaned, 2)
-	}, TestOptions)
-}
-
-func TestDeleteObjectsByAppAccount_DoesNotAffectOtherAccounts(t *testing.T) {
-	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
-		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
-
-		account, err := siaSvc.RegisterAccount(ctx, 1)
-		require.NoError(tb, err)
-
-		appAccount1, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
-		require.NoError(tb, err)
-		appAccount2, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
-		require.NoError(tb, err)
-
-		slab1 := generateSlabID()
-		slab2 := generateSlabID()
-		err = siaSvc.RegisterSlab(ctx, appAccount1.ID, slab1)
-		require.NoError(tb, err)
-		err = siaSvc.RegisterSlab(ctx, appAccount2.ID, slab2)
-		require.NoError(tb, err)
-
-		err = siaSvc.RegisterObject(ctx, appAccount1.ID, "obj1", []string{slab1})
-		require.NoError(tb, err)
-		err = siaSvc.RegisterObject(ctx, appAccount2.ID, "obj2", []string{slab2})
-		require.NoError(tb, err)
-
-		err = siaSvc.DeleteObjectsByAppAccount(ctx, appAccount1.ID)
-		require.NoError(tb, err)
-
-		orphaned2, err := siaSvc.FindOrphanedSlabs(ctx, appAccount2.ID)
-		require.NoError(tb, err)
-		assert.Len(tb, orphaned2, 0)
 	}, TestOptions)
 }
 
@@ -363,7 +310,7 @@ func TestPruneSlabs_DefaultWindowKeepsYoungSlabs(t *testing.T) {
 	}, TestOptions)
 }
 
-func TestPruneSlabs_FullyOrphaned_DeletesPinAndUpload(t *testing.T) {
+func TestPruneSlabsBefore_OldOrphan_DeletesPinAndUpload(t *testing.T) {
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
 
@@ -374,30 +321,29 @@ func TestPruneSlabs_FullyOrphaned_DeletesPinAndUpload(t *testing.T) {
 		require.NoError(tb, err)
 
 		slab1 := generateSlabID()
-		err = siaSvc.RegisterSlab(ctx, appAccount.ID, slab1)
-		require.NoError(tb, err)
-		err = siaSvc.RegisterObject(ctx, appAccount.ID, "obj1", []string{slab1})
-		require.NoError(tb, err)
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, slab1))
+		require.NoError(tb, siaSvc.RegisterObject(ctx, appAccount.ID, "obj1", []string{slab1}))
+		require.NoError(tb, siaSvc.DeleteObject(ctx, appAccount.ID, "obj1"))
+		backdateSlab(tb, ctx, slab1, 100*time.Hour)
 
 		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
 		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
 
 		mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, storageHashMatcher()).Return([]*models.Pin{
 			{Model: gorm.Model{ID: 1}, UserID: 1, UploadID: 1},
-		}, nil)
-		mockPinSvc.EXPECT().DeletePin(mock.Anything, mock.AnythingOfType("uint")).Return(nil)
-		mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, storageHashMatcher()).Return(nil)
+		}, nil).Once()
+		mockPinSvc.EXPECT().DeletePin(mock.Anything, uint(1)).Return(nil).Once()
+		mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, storageHashMatcher()).Return(nil).Once()
 
-		err = siaSvc.PruneSlabs(ctx, appAccount.ID)
-		require.NoError(tb, err)
+		require.NoError(tb, siaSvc.PruneSlabsBefore(ctx, appAccount.ID, time.Now()))
 
 		slabs, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount.ID)
 		require.NoError(tb, err)
-		assert.Len(tb, slabs, 0)
+		assert.Empty(tb, slabs)
 	}, TestOptions)
 }
 
-func TestPruneSlabs_OrphanedSlab_CleansUpPinAndUpload(t *testing.T) {
+func TestPruneSlabsBefore_KeepsReferencedOldSlab(t *testing.T) {
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
 
@@ -408,26 +354,102 @@ func TestPruneSlabs_OrphanedSlab_CleansUpPinAndUpload(t *testing.T) {
 		require.NoError(tb, err)
 
 		slab1 := generateSlabID()
-		err = siaSvc.RegisterSlab(ctx, appAccount.ID, slab1)
-		require.NoError(tb, err)
-		err = siaSvc.RegisterObject(ctx, appAccount.ID, "obj1", []string{slab1})
-		require.NoError(tb, err)
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, slab1))
+		require.NoError(tb, siaSvc.RegisterObject(ctx, appAccount.ID, "obj1", []string{slab1}))
+		backdateSlab(tb, ctx, slab1, 100*time.Hour)
 
 		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
-		mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, mock.Anything).Return([]*models.Pin{}, nil).Once()
 		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
-		mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, mock.Anything).Return(nil).Once()
+		mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, mock.Anything).Return([]*models.Pin{}, nil).Maybe()
+		mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, mock.Anything).Return(nil).Maybe()
 
-		err = siaSvc.PruneSlabs(ctx, appAccount.ID)
-		require.NoError(tb, err)
+		require.NoError(tb, siaSvc.PruneSlabsBefore(ctx, appAccount.ID, time.Now()))
 
 		slabs, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount.ID)
 		require.NoError(tb, err)
-		assert.Len(tb, slabs, 0)
+		assert.Len(tb, slabs, 1, "a referenced slab is never prunable, however old it is")
+
+		mockPinSvc.AssertNotCalled(tb, "GetAllPinsByHash", mock.Anything, mock.Anything)
+		mockUploadSvc.AssertNotCalled(tb, "DeleteUpload", mock.Anything, mock.Anything)
 	}, TestOptions)
 }
 
-func TestPruneSlabs_SharedAcrossAppAccounts_SkipsDeletion(t *testing.T) {
+func TestPruneSlabs_RePinRefreshesSlabAge(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
+
+		account, err := siaSvc.RegisterAccount(ctx, 1)
+		require.NoError(tb, err)
+
+		appAccount, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
+		require.NoError(tb, err)
+
+		slab1 := generateSlabID()
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, slab1))
+		backdateSlab(tb, ctx, slab1, 100*time.Hour)
+
+		// A re-pin bumps indexd's pinned_at, so it must refresh local age too.
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, slab1))
+
+		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
+		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
+		mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, mock.Anything).Return([]*models.Pin{}, nil).Maybe()
+		mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, mock.Anything).Return(nil).Maybe()
+
+		require.NoError(tb, siaSvc.PruneSlabs(ctx, appAccount.ID))
+
+		slabs, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount.ID)
+		require.NoError(tb, err)
+		assert.Len(tb, slabs, 1, "a re-pinned slab is young again")
+
+		mockPinSvc.AssertNotCalled(tb, "GetAllPinsByHash", mock.Anything, mock.Anything)
+	}, TestOptions)
+}
+
+func TestPruneSlabs_ReRegisterAfterPruneRevivesSlab(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
+
+		account, err := siaSvc.RegisterAccount(ctx, 1)
+		require.NoError(tb, err)
+
+		appAccount, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
+		require.NoError(tb, err)
+
+		slab1 := generateSlabID()
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, slab1))
+		backdateSlab(tb, ctx, slab1, 100*time.Hour)
+
+		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
+		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
+		mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, mock.Anything).Return([]*models.Pin{}, nil).Once()
+		mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, mock.Anything).Return(nil).Once()
+
+		require.NoError(tb, siaSvc.PruneSlabsBefore(ctx, appAccount.ID, time.Now()))
+
+		slabs, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount.ID)
+		require.NoError(tb, err)
+		require.Empty(tb, slabs)
+
+		// The app pins the same slab again: the soft-deleted row must come back,
+		// otherwise its objects lose the slab link on the next prune.
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, slab1))
+		require.NoError(tb, siaSvc.RegisterObject(ctx, appAccount.ID, "obj1", []string{slab1}))
+
+		slabs, err = siaSvc.ListSlabsByAppAccount(ctx, appAccount.ID)
+		require.NoError(tb, err)
+		assert.Len(tb, slabs, 1)
+
+		orphaned, err := siaSvc.FindOrphanedSlabs(ctx, appAccount.ID)
+		require.NoError(tb, err)
+		assert.Empty(tb, orphaned)
+	}, TestOptions)
+}
+
+// TestPruneSlabs_SharedSlabKeepsPinsForOtherAccount: indexd only unlinks the
+// pruning account's slab association when another account still references the
+// slab, so drop that association but never the shared pins.
+func TestPruneSlabs_SharedSlabKeepsPinsForOtherAccount(t *testing.T) {
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
 
@@ -440,55 +462,26 @@ func TestPruneSlabs_SharedAcrossAppAccounts_SkipsDeletion(t *testing.T) {
 		require.NoError(tb, err)
 
 		slab1 := generateSlabID()
-		err = siaSvc.RegisterSlab(ctx, appAccount1.ID, slab1)
-		require.NoError(tb, err)
-		err = siaSvc.RegisterSlab(ctx, appAccount2.ID, slab1)
-		require.NoError(tb, err)
-
-		err = siaSvc.RegisterObject(ctx, appAccount1.ID, "obj1", []string{slab1})
-		require.NoError(tb, err)
-		err = siaSvc.RegisterObject(ctx, appAccount2.ID, "obj2", []string{slab1})
-		require.NoError(tb, err)
-
-		err = siaSvc.PruneSlabs(ctx, appAccount1.ID)
-		require.NoError(tb, err)
-
-		slabs2, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount2.ID)
-		require.NoError(tb, err)
-		assert.Len(tb, slabs2, 1)
-		assert.Equal(tb, slab1, slabs2[0].SlabID)
-	}, TestOptions)
-}
-
-func TestPruneSlabs_NoOrphans_NoError(t *testing.T) {
-	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
-		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
-
-		account, err := siaSvc.RegisterAccount(ctx, 1)
-		require.NoError(tb, err)
-
-		appAccount, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
-		require.NoError(tb, err)
-
-		slab1 := generateSlabID()
-		err = siaSvc.RegisterSlab(ctx, appAccount.ID, slab1)
-		require.NoError(tb, err)
-		err = siaSvc.RegisterObject(ctx, appAccount.ID, "obj1", []string{slab1})
-		require.NoError(tb, err)
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount1.ID, slab1))
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount2.ID, slab1))
+		require.NoError(tb, siaSvc.RegisterObject(ctx, appAccount2.ID, "obj2", []string{slab1}))
+		backdateSlab(tb, ctx, slab1, 100*time.Hour)
 
 		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
 		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
-		// Slab becomes orphaned after object deleted; check shows not pinned globally
-		// No pins exist for this hash
-		mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, storageHashMatcher()).Return([]*models.Pin{}, nil)
-		// Delete the upload
-		mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, storageHashMatcher()).Return(nil)
+		mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, mock.Anything).Return([]*models.Pin{}, nil).Maybe()
+		mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, mock.Anything).Return(nil).Maybe()
 
-		err = siaSvc.PruneSlabs(ctx, appAccount.ID)
-		require.NoError(tb, err)
+		require.NoError(tb, siaSvc.PruneSlabsBefore(ctx, appAccount1.ID, time.Now()))
 
-		slabs, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount.ID)
+		slabs1, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount1.ID)
 		require.NoError(tb, err)
-		assert.Len(tb, slabs, 0)
+		slabs2, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount2.ID)
+		require.NoError(tb, err)
+		assert.Empty(tb, slabs1, "account 1's unpinned association is dropped")
+		assert.Len(tb, slabs2, 1, "account 2 still tracks the slab")
+
+		mockPinSvc.AssertNotCalled(tb, "GetAllPinsByHash", mock.Anything, mock.Anything)
+		mockUploadSvc.AssertNotCalled(tb, "DeleteUpload", mock.Anything, mock.Anything)
 	}, TestOptions)
 }

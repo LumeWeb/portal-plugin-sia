@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"time"
 
 	"go.lumeweb.com/portal-plugin-sia/internal/db"
 	core "go.lumeweb.com/portal/core"
@@ -39,9 +40,9 @@ type SiaService interface {
 	// Object and slab pruning methods
 	RegisterObject(ctx context.Context, siaAppAccountID uint, objectID string, slabIDs []string) error
 	DeleteObject(ctx context.Context, siaAppAccountID uint, objectID string) error
-	DeleteObjectsByAppAccount(ctx context.Context, siaAppAccountID uint) error
 	FindOrphanedSlabs(ctx context.Context, siaAppAccountID uint) ([]string, error)
 	PruneSlabs(ctx context.Context, siaAppAccountID uint) error
+	PruneSlabsBefore(ctx context.Context, siaAppAccountID uint, before time.Time) error
 
 	// App listing and account-level pruning
 	ListApps(ctx context.Context, userID uint, filters []queryutil.CrudFilter, sorts []queryutil.Sort, pagination queryutil.Pagination) ([]AppAccount, int64, error)

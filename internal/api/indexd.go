@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/labstack/echo/v4"
 	"github.com/prometheus/client_golang/prometheus"
@@ -19,6 +20,7 @@ import (
 	"go.lumeweb.com/portal/db/models"
 	"go.sia.tech/core/rhp/v4"
 	"go.sia.tech/core/types"
+	indexdAPI "go.sia.tech/indexd/api"
 	"go.sia.tech/indexd/slabs"
 	"go.uber.org/zap"
 	"gorm.io/datatypes"
@@ -304,6 +306,19 @@ func (a *API) withRecordingProxy(c echo.Context, onSuccess func(userID uint)) {
 	onSuccess(userID)
 }
 
+// pruneCutoff mirrors the cutoff indexd's POST /slabs/prune applies: the
+// 'before' query parameter in RFC3339(Nano), as indexd's own client sends it
+// (api.WithBefore), or indexd's default window when absent. An unparseable
+// value does not reach local prune: indexd rejects it with 400 first.
+func pruneCutoff(c echo.Context) time.Time {
+	if raw := c.QueryParam("before"); raw != "" {
+		if before, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			return before
+		}
+	}
+	return time.Now().Add(-indexdAPI.DefaultSlabPruneCutoff)
+}
+
 func (a *API) pruneSlabsHandler(c echo.Context) error {
 	ctx, span := core.TraceMethod(c.Request().Context(), "API.pruneSlabsHandler")
 	defer span.End()
@@ -319,9 +334,10 @@ func (a *API) pruneSlabsHandler(c echo.Context) error {
 		return nil
 	}
 
-	// Delegate to SiaService for full prune logic (testable service layer)
+	// Delegate to SiaService for the local mirror of indexd's prune, using the
+	// same cutoff indexd applied.
 	if appAccountID, ok := getSiaAppAccountID(c); ok {
-		if err := a.siaSvc.PruneSlabs(ctx, appAccountID); err != nil {
+		if err := a.siaSvc.PruneSlabsBefore(ctx, appAccountID, pruneCutoff(c)); err != nil {
 			a.Logger().Error("failed to prune slabs",
 				zap.Uint("appAccountID", appAccountID),
 				zap.Error(err))

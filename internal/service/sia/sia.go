@@ -663,30 +663,28 @@ func (s *SiaService) DeleteObject(ctx context.Context, siaAppAccountID uint, obj
 	})
 }
 
-// DeleteObjectsByAppAccount bulk deletes all objects and their relationships for an app account
-func (s *SiaService) DeleteObjectsByAppAccount(ctx context.Context, siaAppAccountID uint) error {
-	ctx, span := core.TraceMethod(ctx, "SiaService.DeleteObjectsByAppAccount")
-	defer span.End()
-
-	return db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
-		// First delete all join records for objects of this app account (subquery approach not universal)
-		var objects []siaDB.SiaObject
-		if err := tx.Where("sia_app_account_id = ? AND deleted_at IS NULL", siaAppAccountID).Find(&objects).Error; err == nil {
-			for _, obj := range objects {
-				tx.Where("sia_object_id = ?", obj.ID).Delete(&siaDB.SiaObjectSlab{})
-			}
-		}
-
-		// Then delete all objects
-		return tx.Where("sia_app_account_id = ?", siaAppAccountID).Delete(&siaDB.SiaObject{})
-	})
-}
-
-// FindOrphanedSlabs returns slabIDs that have no referencing objects across ANY app account
+// FindOrphanedSlabs returns slabIDs of an account whose slab row no object row
+// links to. Links are per account row, so a slab shared with another account
+// still counts as orphaned for this one - but see PruneSlabsBefore, which then
+// leaves the shared pins alone.
 func (s *SiaService) FindOrphanedSlabs(ctx context.Context, siaAppAccountID uint) ([]string, error) {
 	ctx, span := core.TraceMethod(ctx, "SiaService.FindOrphanedSlabs")
 	defer span.End()
 
+	return s.findSlabIDs(ctx, siaAppAccountID, nil)
+}
+
+// findPrunableSlabs returns the account's slabs that indexd's prune is allowed
+// to unpin: no local object references them, and they have not been pinned
+// (locally registered or refreshed) since before.
+func (s *SiaService) findPrunableSlabs(ctx context.Context, siaAppAccountID uint, before time.Time) ([]string, error) {
+	ctx, span := core.TraceMethod(ctx, "SiaService.findPrunableSlabs")
+	defer span.End()
+
+	return s.findSlabIDs(ctx, siaAppAccountID, &before)
+}
+
+func (s *SiaService) findSlabIDs(ctx context.Context, siaAppAccountID uint, before *time.Time) ([]string, error) {
 	var orphanedSlabs []siaDB.SiaSlab
 
 	subQuery := s.DB().Model(&siaDB.SiaObjectSlab{}).
@@ -695,10 +693,13 @@ func (s *SiaService) FindOrphanedSlabs(ctx context.Context, siaAppAccountID uint
 		Where("sia_object_slabs.deleted_at IS NULL")
 
 	err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
-		return tx.
+		query := tx.
 			Where("sia_slabs.sia_app_account_id = ? AND sia_slabs.deleted_at IS NULL", siaAppAccountID).
-			Where("sia_slabs.id NOT IN (?)", subQuery).
-			Find(&orphanedSlabs)
+			Where("sia_slabs.id NOT IN (?)", subQuery)
+		if before != nil {
+			query = query.Where("sia_slabs.updated_at < ?", *before)
+		}
+		return query.Find(&orphanedSlabs)
 	})
 	if err != nil {
 		return nil, err
@@ -711,23 +712,35 @@ func (s *SiaService) FindOrphanedSlabs(ctx context.Context, siaAppAccountID uint
 	return slabIDs, nil
 }
 
-// PruneSlabs orchestrates full prune logic: finds orphaned slabs, cleans up records,
-// and deletes pins/uploads only when no other references exist
+// PruneSlabs reconciles local state after indexd pruned an account's slabs with
+// its default cutoff. See PruneSlabsBefore.
 func (s *SiaService) PruneSlabs(ctx context.Context, siaAppAccountID uint) error {
 	ctx, span := core.TraceMethod(ctx, "SiaService.PruneSlabs")
 	defer span.End()
 
-	// 1. Delete all sia_objects + sia_object_slabs for this app account (indexd pruned them)
-	if err := s.DeleteObjectsByAppAccount(ctx, siaAppAccountID); err != nil {
-		return fmt.Errorf("failed to delete objects: %w", err)
+	return s.PruneSlabsBefore(ctx, siaAppAccountID, time.Now().Add(-api.DefaultSlabPruneCutoff))
+}
+
+// PruneSlabsBefore mirrors indexd's POST /slabs/prune locally: indexd unpins
+// slabs of the account that are older than before and that none of the
+// account's objects reference, and leaves objects alone. So this drops local
+// slab records only when they are older than before AND no local object
+// references them, then releases pins/uploads only when no other app account
+// still tracks the slab. Objects and their slab links are never deleted: they
+// are the refcount data that makes orphan detection possible.
+func (s *SiaService) PruneSlabsBefore(ctx context.Context, siaAppAccountID uint, before time.Time) error {
+	ctx, span := core.TraceMethod(ctx, "SiaService.PruneSlabsBefore")
+	defer span.End()
+
+	if before.IsZero() {
+		before = time.Now().Add(-api.DefaultSlabPruneCutoff)
 	}
 
-	// 2. Find orphaned slabs
-	orphanedSlabIDs, err := s.FindOrphanedSlabs(ctx, siaAppAccountID)
+	prunableSlabIDs, err := s.findPrunableSlabs(ctx, siaAppAccountID, before)
 	if err != nil {
-		return fmt.Errorf("failed to find orphaned slabs: %w", err)
+		return fmt.Errorf("failed to find prunable slabs: %w", err)
 	}
-	if len(orphanedSlabIDs) == 0 {
+	if len(prunableSlabIDs) == 0 {
 		return nil
 	}
 
@@ -735,8 +748,7 @@ func (s *SiaService) PruneSlabs(ctx context.Context, siaAppAccountID uint) error
 	pinSvc := core.GetService[core.PinService](s.Context(), core.PIN_SERVICE)
 	uploadSvc := core.GetService[core.UploadService](s.Context(), core.UPLOAD_SERVICE)
 
-	// 3. Process each orphaned slab
-	for _, slabID := range orphanedSlabIDs {
+	for _, slabID := range prunableSlabIDs {
 		// 3a. Delete this app account's slab record
 		if err := s.DeleteSlab(ctx, siaAppAccountID, slabID); err != nil {
 			s.Logger().Error("failed to delete slab record",
@@ -746,7 +758,8 @@ func (s *SiaService) PruneSlabs(ctx context.Context, siaAppAccountID uint) error
 			continue
 		}
 
-		// 3b. Check: does ANY sia_slab record still exist for this slabID (other app accounts)?
+		// 3b. Does ANY other app account still track this slab? If so, indexd
+		// kept the slab pinned for that account and only unlinked ours.
 		var stillInUse bool
 		err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
 			var count int64
@@ -763,13 +776,12 @@ func (s *SiaService) PruneSlabs(ctx context.Context, siaAppAccountID uint) error
 			continue
 		}
 		if stillInUse {
-			// Slab still referenced by another app account - skip
 			continue
 		}
 
-		// 3c. No other app account uses this slab - the portal's slab pin
-		// is now an orphan. indexd already pruned the slab data, so there's
-		// no real data left to protect. Clean up pins, uploads, and quota.
+		// 3c. No other app account tracks this slab, so the portal's slab pin
+		// is now an orphan. indexd already unpinned it, so there's no real
+		// data left to protect. Release pins, uploads, and quota.
 		storageHash, hashErr := internal.NewSiaHash(slabID)
 		if hashErr != nil {
 			s.Logger().Error("invalid slab ID hash",

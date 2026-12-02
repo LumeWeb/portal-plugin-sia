@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -85,6 +86,15 @@ func registerSlabsAndObjectsMultiAccount(ctx context.Context, svc *SiaService, a
 	return nil
 }
 
+// deleteAllObjectsForAccount soft-deletes every local object row of an account,
+// simulating an app that unpinned its objects, without using production APIs.
+func deleteAllObjectsForAccount(t *testing.T, ctxTest core.Context, appAccountID uint) {
+	t.Helper()
+	require.NoError(t, ctxTest.DB().
+		Where("sia_app_account_id = ?", appAccountID).
+		Delete(&db.SiaObject{}).Error)
+}
+
 // TestPruneSlabsParameterized runs comprehensive parameterized prune scenarios
 func TestPruneSlabsParameterized(t *testing.T) {
 	testCases := []struct {
@@ -107,8 +117,7 @@ func TestPruneSlabsParameterized(t *testing.T) {
 				require.NoError(t, err)
 
 				// Delete all objects, then prune should find all 7 slabs orphaned
-				err = svc.DeleteObjectsByAppAccount(ctx, account.ID)
-				require.NoError(t, err)
+				deleteAllObjectsForAccount(t, ctxTest, account.ID)
 
 				// Setup mocks for 7 slabs being deleted
 				for i := 0; i < 7; i++ {
@@ -134,8 +143,7 @@ func TestPruneSlabsParameterized(t *testing.T) {
 				require.NoError(t, err)
 
 				// Delete all objects from account A
-				err = svc.DeleteObjectsByAppAccount(ctx, accountA.ID)
-				require.NoError(t, err)
+				deleteAllObjectsForAccount(t, ctxTest, accountA.ID)
 
 				// Prune for account A: 5 slabs found orphaned for A, but shared with B
 				// Should NOT delete because B still references them
@@ -157,15 +165,14 @@ func TestPruneSlabsParameterized(t *testing.T) {
 				require.NoError(t, err)
 
 				// Delete from account A only - account B still has objects
-				err = svc.DeleteObjectsByAppAccount(ctx, accountA.ID)
-				require.NoError(t, err)
+				deleteAllObjectsForAccount(t, ctxTest, accountA.ID)
 
 				// Prune for A: 5 slabs found orphaned for A, but B still references them
 				return accountA.ID, 5, 0
 			},
 		},
 		{
-			name: "ChainReferences_DeleteSecondFromEnd_Cascades",
+			name: "ChainReferences_DeleteSecondFromEnd_PrunesOrphan",
 			setupFunc: func(ctx context.Context, svc *SiaService, ctxTest core.Context, mockPinSvc *coreMocks.MockPinService, mockUploadSvc *coreMocks.MockUploadService) (uint, int, int) {
 				account := createAccount(ctxTest)
 
@@ -178,19 +185,15 @@ func TestPruneSlabsParameterized(t *testing.T) {
 				err := registerSlabsAndObjects(ctx, svc, account.ID, objects)
 				require.NoError(t, err)
 
-				// Delete only obj2 manually — obj1 still references s0 and s1
+				// Delete only obj2: obj1 still references s0 and s1, so prune
+				// may only drop s2.
 				err = svc.DeleteObject(ctx, account.ID, "obj2")
 				require.NoError(t, err)
 
-				// Before PruneSlabs: only s2 is orphaned (obj1 still references s0, s1)
-				// But PruneSlabs calls DeleteObjectsByAppAccount first, which deletes obj1 too
-				// → all 3 slabs become orphaned and get pruned
-				for range 3 {
-					mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, storageHashMatcher()).Return([]*models.Pin{}, nil).Once()
-					mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, storageHashMatcher()).Return(nil).Maybe()
-				}
+				mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, storageHashMatcher()).Return([]*models.Pin{}, nil).Once()
+				mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, storageHashMatcher()).Return(nil).Maybe()
 
-				return account.ID, 1, 3
+				return account.ID, 1, 1
 			},
 		},
 		{
@@ -208,8 +211,7 @@ func TestPruneSlabsParameterized(t *testing.T) {
 				require.NoError(t, err)
 
 				// Delete ALL objects (using bulk delete)
-				err = svc.DeleteObjectsByAppAccount(ctx, account.ID)
-				require.NoError(t, err)
+				deleteAllObjectsForAccount(t, ctxTest, account.ID)
 
 				// Setup mocks for 4 slabs being deleted
 				for i := 0; i < 4; i++ {
@@ -234,8 +236,7 @@ func TestPruneSlabsParameterized(t *testing.T) {
 				require.NoError(t, err)
 
 				// Delete both
-				err = svc.DeleteObjectsByAppAccount(ctx, account.ID)
-				require.NoError(t, err)
+				deleteAllObjectsForAccount(t, ctxTest, account.ID)
 
 				// Setup mocks for 3 slabs being deleted
 				for i := 0; i < 3; i++ {
@@ -292,8 +293,7 @@ func TestPruneSlabsParameterized(t *testing.T) {
 				require.NoError(t, err)
 
 				// Delete all
-				err = svc.DeleteObjectsByAppAccount(ctx, account.ID)
-				require.NoError(t, err)
+				deleteAllObjectsForAccount(t, ctxTest, account.ID)
 
 				// Setup mocks for 100 slabs being deleted
 				for i := 0; i < 100; i++ {
@@ -326,7 +326,7 @@ func TestPruneSlabsParameterized(t *testing.T) {
 				assert.Len(t, orphanedBefore, expectedOrphans, "orphaned slabs count mismatch before prune")
 
 				// Run prune
-				err = siaSvc.PruneSlabs(ctx, appAccountID)
+				err = siaSvc.PruneSlabsBefore(ctx, appAccountID, time.Now().Add(time.Hour))
 				require.NoError(t, err)
 
 				// Verify orphans after (should be 0)
@@ -371,13 +371,12 @@ func TestPruneSlabsConcurrent(t *testing.T) {
 
 		// Delete all objects from all accounts (sequential to avoid SQLite lock)
 		for _, acc := range accounts {
-			err := siaSvc.DeleteObjectsByAppAccount(context.Background(), acc.ID)
-			require.NoError(t, err)
+			deleteAllObjectsForAccount(t, ctxTest, acc.ID)
 		}
 
 		// Prune all accounts (sequential to avoid SQLite lock)
 		for _, acc := range accounts {
-			err := siaSvc.PruneSlabs(context.Background(), acc.ID)
+			err := siaSvc.PruneSlabsBefore(context.Background(), acc.ID, time.Now().Add(time.Hour))
 			require.NoError(t, err)
 		}
 

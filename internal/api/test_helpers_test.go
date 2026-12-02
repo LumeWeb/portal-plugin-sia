@@ -89,7 +89,7 @@ func (m *mockHelper) SetupSiaServiceMocks(userID uint) *siaMocks.MockSiaService 
 	mockSiaService.EXPECT().DeleteSlab(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("string")).Return(nil).Maybe()
 	mockSiaService.EXPECT().RegisterSlab(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("string")).Return(nil).Maybe()
 	mockSiaService.EXPECT().RegisterObject(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("string"), mock.AnythingOfType("[]string")).Return(nil).Maybe()
-	mockSiaService.EXPECT().PruneSlabs(mock.Anything, mock.AnythingOfType("uint")).Return(nil).Maybe()
+	mockSiaService.EXPECT().PruneSlabsBefore(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("time.Time")).Return(nil).Maybe()
 
 	// Setup auth request tracking
 	mockSiaService.EXPECT().StoreAuthRequest(mock.Anything, mock.AnythingOfType("string"), mock.AnythingOfType("uint")).Return(nil).Maybe()
@@ -262,7 +262,7 @@ func (m *mockHelper) setupSignedAccount() (types.PrivateKey, uint) {
 	mockSiaService.EXPECT().DeleteObject(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("string")).Return(nil).Maybe()
 	mockSiaService.EXPECT().DeleteSlab(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("string")).Return(nil).Maybe()
 	mockSiaService.EXPECT().RetireSlab(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("uint"), mock.AnythingOfType("string")).Return(false, nil).Maybe()
-	mockSiaService.EXPECT().PruneSlabs(mock.Anything, mock.AnythingOfType("uint")).Return(nil).Maybe()
+	mockSiaService.EXPECT().PruneSlabsBefore(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("time.Time")).Return(nil).Maybe()
 
 	m.SetupQuotaServiceMocks(TestUserID)
 	m.setupUploadServiceMocks()
