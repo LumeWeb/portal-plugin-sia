@@ -175,6 +175,69 @@ func TestDeleteAppAccount_ReleasesObjectPinWhenLastApp(t *testing.T) {
 	}, TestOptions)
 }
 
+// TestDeleteAppAccount_ChunksObjectLookupKeepsSharedPins covers a large app:
+// the shared-object lookup is chunked to stay under the SQL bind limit, and
+// batching must not change which pins survive.
+func TestDeleteAppAccount_ChunksObjectLookupKeepsSharedPins(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		pk := generateTestPublicKey()
+		siaSvc, appAccount := setupDeletableApp(tb, ctx, 1, pk)
+
+		otherApp, err := siaSvc.RegisterAppAccount(ctx, appAccount.SiaAccountID, generateTestPublicKey())
+		require.NoError(tb, err)
+
+		// Five objects, one of them also tracked by another app of the user.
+		objectIDs := make([]string, 5)
+		for i := range objectIDs {
+			objectIDs[i] = generateSlabID()
+			require.NoError(tb, siaSvc.RegisterObject(ctx, appAccount.ID, objectIDs[i], nil))
+		}
+		sharedObject := objectIDs[2]
+		require.NoError(tb, siaSvc.RegisterObject(ctx, otherApp.ID, sharedObject, nil))
+
+		// Shrink the chunk so the test exercises multiple lookups.
+		previousChunk := objectLookupChunk
+		objectLookupChunk = 2
+		tb.Cleanup(func() { objectLookupChunk = previousChunk })
+
+		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
+		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
+
+		for i, objectID := range objectIDs {
+			if objectID == sharedObject {
+				continue
+			}
+			storageHash, err := internal.NewSiaHash(objectID)
+			require.NoError(tb, err)
+			expectedHash := storageHash
+
+			mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, mock.MatchedBy(func(h core.StorageHash) bool {
+				return h != nil && bytes.Equal(h.Multihash(), expectedHash.Multihash())
+			})).Return([]*models.Pin{
+				{Model: gorm.Model{ID: uint(20 + i)}, UserID: 1, UploadID: uint(20 + i)},
+			}, nil).Once()
+			mockPinSvc.EXPECT().DeletePin(mock.Anything, uint(20+i)).Return(nil).Once()
+			mockUploadSvc.EXPECT().GetUploadByID(mock.Anything, uint(20+i)).Return(&models.Upload{
+				Model: gorm.Model{ID: uint(20 + i)}, UserID: 1, Size: 0,
+			}, nil).Once()
+			mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, mock.MatchedBy(func(h core.StorageHash) bool {
+				return h != nil && bytes.Equal(h.Multihash(), expectedHash.Multihash())
+			})).Return(nil).Once()
+		}
+
+		sharedHash, err := internal.NewSiaHash(sharedObject)
+		require.NoError(tb, err)
+
+		require.NoError(tb, siaSvc.DeleteAppAccount(ctx, appAccount.SiaAccountID, pk))
+
+		mockPinSvc.AssertNotCalled(tb, "GetAllPinsByHash", mock.Anything, mock.MatchedBy(func(h core.StorageHash) bool {
+			return h != nil && bytes.Equal(h.Multihash(), sharedHash.Multihash())
+		}))
+		mockPinSvc.AssertExpectations(tb)
+		mockUploadSvc.AssertExpectations(tb)
+	}, TestOptions)
+}
+
 // TestReleaseUserPinAndUpload_KeepsUploadWhenPinDeleteFails: a pin that could
 // not be deleted still references the upload, so removing the upload would
 // break the record that pin points at.

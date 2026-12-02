@@ -230,6 +230,10 @@ func (s *SiaService) DeleteAppAccount(ctx context.Context, siaAccountID uint, ac
 	return s.deleteAppAccountLocal(ctx, appAccount)
 }
 
+// objectLookupChunk bounds the object IDs bound into one lookup, staying under
+// common SQL parameter limits. A variable so tests can shrink it.
+var objectLookupChunk = 500
+
 // deleteAppAccountLocal removes an app account's local objects, slabs and
 // account row, then releases the user's pins for slabs that no remaining app
 // account of the same Sia account tracks. indexd keeps a slab pinned while any
@@ -260,6 +264,34 @@ func (s *SiaService) deleteAppAccountLocal(ctx context.Context, appAccount siaDB
 			Pluck("object_id", &objectIDs)
 	}); err != nil {
 		return fmt.Errorf("failed to list app account objects: %w", err)
+	}
+
+	// Which of these objects do the user's other apps still have? Resolved
+	// before anything is deleted: a read failure here must not strand pins and
+	// quota behind rows that are already gone, since a retry then finds no app
+	// account. The IN list is chunked to stay under the SQL bind limit.
+	stillTracked := make(map[string]bool)
+	for start := 0; start < len(objectIDs); start += objectLookupChunk {
+		end := start + objectLookupChunk
+		if end > len(objectIDs) {
+			end = len(objectIDs)
+		}
+
+		var trackedIDs []string
+		if err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+			return tx.WithContext(ctx).Model(&siaDB.SiaObject{}).
+				Joins("JOIN sia_app_accounts ON sia_app_accounts.id = sia_objects.sia_app_account_id").
+				Where("sia_app_accounts.sia_account_id = ? AND sia_app_accounts.deleted_at IS NULL", appAccount.SiaAccountID).
+				Where("sia_objects.sia_app_account_id != ?", appAccount.ID).
+				Where("sia_objects.object_id IN ?", objectIDs[start:end]).
+				Distinct().
+				Pluck("sia_objects.object_id", &trackedIDs)
+		}); err != nil {
+			return fmt.Errorf("failed to list app account objects still tracked: %w", err)
+		}
+		for _, trackedID := range trackedIDs {
+			stillTracked[trackedID] = true
+		}
 	}
 
 	// indexd dropped this app's objects with the account; do the same locally
@@ -301,26 +333,7 @@ func (s *SiaService) deleteAppAccountLocal(ctx context.Context, appAccount siaDB
 
 	// The app's object pins are virtual per-user rows created by the object
 	// handler; drop them too unless another app of the user still has the
-	// object, otherwise the user keeps ghost pins and uploads. One query, so a
-	// large app does not turn deletion into per-object round trips.
-	stillTracked := make(map[string]bool)
-	if len(objectIDs) > 0 {
-		var trackedIDs []string
-		if err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
-			return tx.WithContext(ctx).Model(&siaDB.SiaObject{}).
-				Joins("JOIN sia_app_accounts ON sia_app_accounts.id = sia_objects.sia_app_account_id").
-				Where("sia_app_accounts.sia_account_id = ? AND sia_app_accounts.deleted_at IS NULL", appAccount.SiaAccountID).
-				Where("sia_objects.object_id IN ?", objectIDs).
-				Distinct().
-				Pluck("sia_objects.object_id", &trackedIDs)
-		}); err != nil {
-			return fmt.Errorf("failed to list app account objects still tracked: %w", err)
-		}
-		for _, trackedID := range trackedIDs {
-			stillTracked[trackedID] = true
-		}
-	}
-
+	// object, otherwise the user keeps ghost pins and uploads.
 	for _, objectID := range objectIDs {
 		if stillTracked[objectID] {
 			continue
