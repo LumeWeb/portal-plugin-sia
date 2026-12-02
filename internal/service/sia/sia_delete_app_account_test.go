@@ -238,6 +238,67 @@ func TestDeleteAppAccount_ChunksObjectLookupKeepsSharedPins(t *testing.T) {
 	}, TestOptions)
 }
 
+// TestDeleteAppAccount_ChunksSlabLookupKeepsSharedSlabs covers a large app:
+// the slab lookup is chunked like the object one, and batching must not change
+// which pins survive.
+func TestDeleteAppAccount_ChunksSlabLookupKeepsSharedSlabs(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		pk := generateTestPublicKey()
+		siaSvc, appAccount := setupDeletableApp(tb, ctx, 1, pk)
+
+		otherApp, err := siaSvc.RegisterAppAccount(ctx, appAccount.SiaAccountID, generateTestPublicKey())
+		require.NoError(tb, err)
+
+		slabIDs := make([]string, 5)
+		for i := range slabIDs {
+			slabIDs[i] = generateSlabID()
+			require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, slabIDs[i]))
+		}
+		sharedSlab := slabIDs[3]
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, otherApp.ID, sharedSlab))
+
+		previousChunk := objectLookupChunk
+		objectLookupChunk = 2
+		tb.Cleanup(func() { objectLookupChunk = previousChunk })
+
+		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
+		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
+
+		for i, slabID := range slabIDs {
+			if slabID == sharedSlab {
+				continue
+			}
+			slabHash, err := internal.NewSiaHash(slabID)
+			require.NoError(tb, err)
+			expectedHash := slabHash
+
+			matches := mock.MatchedBy(func(h core.StorageHash) bool {
+				return h != nil && bytes.Equal(h.Multihash(), expectedHash.Multihash())
+			})
+
+			mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, matches).Return([]*models.Pin{
+				{Model: gorm.Model{ID: uint(40 + i)}, UserID: 1, UploadID: uint(40 + i)},
+			}, nil).Once()
+			mockPinSvc.EXPECT().DeletePin(mock.Anything, uint(40+i)).Return(nil).Once()
+			mockUploadSvc.EXPECT().GetUploadByID(mock.Anything, uint(40+i)).Return(&models.Upload{
+				Model: gorm.Model{ID: uint(40 + i)}, UserID: 1, Size: 4096,
+			}, nil).Once()
+			mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, matches).Return(nil).Once()
+		}
+
+		sharedHash, err := internal.NewSiaHash(sharedSlab)
+		require.NoError(tb, err)
+
+		require.NoError(tb, siaSvc.DeleteAppAccount(ctx, appAccount.SiaAccountID, pk))
+
+		mockPinSvc.AssertNotCalled(tb, "GetAllPinsByHash", mock.Anything, mock.MatchedBy(func(h core.StorageHash) bool {
+			return h != nil && bytes.Equal(h.Multihash(), sharedHash.Multihash())
+		}))
+		mockPinSvc.AssertExpectations(tb)
+		mockUploadSvc.AssertExpectations(tb)
+	}, TestOptions)
+}
+
 // TestDeleteAppAccount_SecondDeletionReleasesSharedPin: the release decision is
 // made after this app's own rows are gone, so when two apps of the user share
 // a slab and an object, the deletion that happens last releases the pin.

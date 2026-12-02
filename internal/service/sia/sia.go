@@ -258,6 +258,10 @@ func (s *SiaService) deleteAppAccountLocal(ctx context.Context, appAccount siaDB
 	var releaseSlabs, releaseObjects []string
 
 	err = db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+		// The retry wrapper may run this closure again; a failed attempt must
+		// not carry releases over into the next one.
+		releaseSlabs, releaseObjects = nil, nil
+
 		var slabs []siaDB.SiaSlab
 		if err := tx.Where("sia_app_account_id = ?", appAccount.ID).Find(&slabs).Error; err != nil {
 			tx.AddError(err)
@@ -302,13 +306,19 @@ func (s *SiaService) deleteAppAccountLocal(ctx context.Context, appAccount siaDB
 
 		// With this app's rows gone, anything still live belongs to another app
 		// of the same Sia account and must keep its pin.
-		if len(slabIDs) > 0 {
-			trackedSlabs := make(map[string]bool)
+		// Both ID lists are chunked to stay under the SQL bind limit.
+		trackedSlabs := make(map[string]bool)
+		for begin := 0; begin < len(slabIDs); begin += objectLookupChunk {
+			stop := begin + objectLookupChunk
+			if stop > len(slabIDs) {
+				stop = len(slabIDs)
+			}
+
 			var liveSlabIDs []string
 			if err := tx.WithContext(ctx).Model(&siaDB.SiaSlab{}).
 				Joins("JOIN sia_app_accounts ON sia_app_accounts.id = sia_slabs.sia_app_account_id").
 				Where("sia_app_accounts.sia_account_id = ? AND sia_app_accounts.deleted_at IS NULL", appAccount.SiaAccountID).
-				Where("sia_slabs.slab_id IN ?", slabIDs).
+				Where("sia_slabs.slab_id IN ?", slabIDs[begin:stop]).
 				Distinct().
 				Pluck("sia_slabs.slab_id", &liveSlabIDs).Error; err != nil {
 				tx.AddError(err)
@@ -317,14 +327,14 @@ func (s *SiaService) deleteAppAccountLocal(ctx context.Context, appAccount siaDB
 			for _, liveSlabID := range liveSlabIDs {
 				trackedSlabs[liveSlabID] = true
 			}
-			for _, slabID := range slabIDs {
-				if !trackedSlabs[slabID] {
-					releaseSlabs = append(releaseSlabs, slabID)
-				}
+		}
+
+		for _, slabID := range slabIDs {
+			if !trackedSlabs[slabID] {
+				releaseSlabs = append(releaseSlabs, slabID)
 			}
 		}
 
-		// The IN list is chunked to stay under the SQL bind limit.
 		trackedObjects := make(map[string]bool)
 		for begin := 0; begin < len(objectIDs); begin += objectLookupChunk {
 			stop := begin + objectLookupChunk
