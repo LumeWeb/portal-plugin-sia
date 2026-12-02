@@ -74,7 +74,11 @@ func TestRegisterObject_Idempotent(t *testing.T) {
 	}, TestOptions)
 }
 
-func TestRegisterObject_SkipsUnknownSlabs(t *testing.T) {
+// TestRegisterObject_RepairsUnknownSlab: indexd accepted an object that
+// references a slab, so the app does pin that slab and the mirror is simply
+// behind. Dropping the edge would later let an unpin free data this object
+// still uses, so the missing slab row is repaired instead.
+func TestRegisterObject_RepairsUnknownSlab(t *testing.T) {
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
 
@@ -85,11 +89,27 @@ func TestRegisterObject_SkipsUnknownSlabs(t *testing.T) {
 		require.NoError(tb, err)
 
 		slab1 := generateSlabID()
-		err = siaSvc.RegisterSlab(ctx, appAccount.ID, slab1)
-		require.NoError(tb, err)
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, slab1))
 
-		err = siaSvc.RegisterObject(ctx, appAccount.ID, "obj1", []string{slab1, "unknown-slab"})
+		// The app pinned this slab, but the mirror lost the row.
+		missingSlab := generateSlabID()
+
+		require.NoError(tb, siaSvc.RegisterObject(ctx, appAccount.ID, "obj1", []string{slab1, missingSlab}))
+
+		slabs, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount.ID)
 		require.NoError(tb, err)
+		assert.Len(tb, slabs, 2)
+
+		// Both edges exist, so neither slab looks orphaned.
+		orphaned, err := siaSvc.FindOrphanedSlabs(ctx, appAccount.ID)
+		require.NoError(tb, err)
+		assert.Empty(tb, orphaned)
+
+		// And the edge is real: dropping the object orphans both slabs.
+		require.NoError(tb, siaSvc.DeleteObject(ctx, appAccount.ID, "obj1"))
+		orphaned, err = siaSvc.FindOrphanedSlabs(ctx, appAccount.ID)
+		require.NoError(tb, err)
+		assert.ElementsMatch(tb, []string{slab1, missingSlab}, orphaned)
 	}, TestOptions)
 }
 

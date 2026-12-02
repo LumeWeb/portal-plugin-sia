@@ -363,6 +363,34 @@ func TestPinObject_Success(t *testing.T) {
 	}, TestOptions)
 }
 
+// TestPinObject_AlreadyPinnedStillRegistersObject covers the multi-app case:
+// indexd is per app key and so is the mirror. When app B pins an object app A
+// already pinned, the user's pin is a duplicate but B's object->slab edges are
+// not, and without them a later unpin can free data B still references.
+func TestPinObject_AlreadyPinnedStillRegistersObject(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		helper := newMockHelper(t, ctx)
+
+		// The user already has this object pinned, e.g. through another app.
+		// Register before setupSignedAccount: it installs a false default and
+		// the first match wins.
+		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
+		mockPinSvc.EXPECT().UploadPinnedByUser(mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+
+		sk, _ := helper.setupSignedAccount()
+		req := newTestPinObjectRequest(t, sk)
+
+		resp := helper.makeSignedRequest(http.MethodPost, "/objects", sk, mustMarshalJSON(t, req))
+		assert.Equal(t, http.StatusNoContent, resp.Code)
+
+		mockSiaService := core.GetService[*siaMocks.MockSiaService](ctx, pluginCore.SIA_SERVICE)
+		mockSiaService.AssertCalled(tb, "RegisterObject", mock.Anything, uint(1), req.ID.String(), mock.AnythingOfType("[]string"))
+
+		// The duplicate upload and pin are still skipped.
+		mockPinSvc.AssertNotCalled(tb, "CreatePin", mock.Anything, mock.Anything, mock.Anything)
+	}, TestOptions)
+}
+
 func TestPinObject_ValidationError(t *testing.T) {
 	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		helper := newMockHelper(t, ctx)
