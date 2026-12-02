@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -157,6 +158,65 @@ func TestUnpinSlab_AuthError(t *testing.T) {
 		resp := helper.makeRequest(http.MethodDelete, fmt.Sprintf("/slabs/%s", slabID), nil)
 
 		assert.Equal(t, http.StatusUnauthorized, resp.Code)
+	}, TestOptions)
+}
+
+// TestPruneSlabs_ForwardsBeforeCutoff checks that local prune mirrors the
+// cutoff indexd applied. indexd reads the 'before' query parameter in
+// RFC3339(Nano); its own client sends it that way (api.WithBefore).
+func TestPruneSlabs_ForwardsBeforeCutoff(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		helper := newMockHelper(t, ctx)
+
+		before := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+		// Register before setupSignedAccount: it adds a broad Maybe()
+		// expectation for the same call and the first match wins.
+		mockSiaService := core.GetService[*siaMocks.MockSiaService](ctx, pluginCore.SIA_SERVICE)
+		mockSiaService.EXPECT().PruneSlabsBefore(mock.Anything, uint(1), mock.MatchedBy(func(got time.Time) bool {
+			return got.Equal(before)
+		})).Return(nil).Once()
+
+		sk, _ := helper.setupSignedAccount()
+
+		resp := helper.makeSignedRequest(http.MethodPost,
+			"/slabs/prune?before="+before.Format(time.RFC3339Nano), sk, nil)
+		assert.Equal(t, http.StatusNoContent, resp.Code)
+	}, TestOptions)
+}
+
+// TestPruneSlabs_DefaultsToIndexdWindow checks that a prune without 'before'
+// mirrors indexd's default 72h window instead of pruning everything orphaned.
+// TestPruneSlabs_UnparseableBeforeSkipsLocalPrune: indexd rejects a bad
+// 'before' itself. Guessing a local cutoff for a value we cannot read could
+// prune slabs indexd kept, so the local mirror stays out of it.
+func TestPruneSlabs_UnparseableBeforeSkipsLocalPrune(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		helper := newMockHelper(t, ctx)
+		sk, _ := helper.setupSignedAccount()
+
+		resp := helper.makeSignedRequest(http.MethodPost, "/slabs/prune?before=not-a-time", sk, nil)
+		assert.Equal(t, http.StatusNoContent, resp.Code)
+
+		mockSiaService := core.GetService[*siaMocks.MockSiaService](ctx, pluginCore.SIA_SERVICE)
+		mockSiaService.AssertNotCalled(tb, "PruneSlabsBefore", mock.Anything, mock.Anything, mock.Anything)
+	}, TestOptions)
+}
+
+func TestPruneSlabs_DefaultsToIndexdWindow(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		helper := newMockHelper(t, ctx)
+
+		mockSiaService := core.GetService[*siaMocks.MockSiaService](ctx, pluginCore.SIA_SERVICE)
+		mockSiaService.EXPECT().PruneSlabsBefore(mock.Anything, uint(1), mock.MatchedBy(func(got time.Time) bool {
+			age := time.Since(got)
+			return age > 71*time.Hour && age < 73*time.Hour
+		})).Return(nil).Once()
+
+		sk, _ := helper.setupSignedAccount()
+
+		resp := helper.makeSignedRequest(http.MethodPost, "/slabs/prune", sk, nil)
+		assert.Equal(t, http.StatusNoContent, resp.Code)
 	}, TestOptions)
 }
 

@@ -6,6 +6,7 @@ package mocks
 
 import (
 	"context"
+	"time"
 
 	mock "github.com/stretchr/testify/mock"
 	"go.lumeweb.com/portal-plugin-sia/core"
@@ -647,63 +648,6 @@ func (_c *MockSiaService_DeleteObject_Call) Return(err error) *MockSiaService_De
 }
 
 func (_c *MockSiaService_DeleteObject_Call) RunAndReturn(run func(ctx context.Context, siaAppAccountID uint, objectID string) error) *MockSiaService_DeleteObject_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// DeleteObjectsByAppAccount provides a mock function for the type MockSiaService
-func (_mock *MockSiaService) DeleteObjectsByAppAccount(ctx context.Context, siaAppAccountID uint) error {
-	ret := _mock.Called(ctx, siaAppAccountID)
-
-	if len(ret) == 0 {
-		panic("no return value specified for DeleteObjectsByAppAccount")
-	}
-
-	var r0 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, uint) error); ok {
-		r0 = returnFunc(ctx, siaAppAccountID)
-	} else {
-		r0 = ret.Error(0)
-	}
-	return r0
-}
-
-// MockSiaService_DeleteObjectsByAppAccount_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'DeleteObjectsByAppAccount'
-type MockSiaService_DeleteObjectsByAppAccount_Call struct {
-	*mock.Call
-}
-
-// DeleteObjectsByAppAccount is a helper method to define mock.On call
-//   - ctx context.Context
-//   - siaAppAccountID uint
-func (_e *MockSiaService_Expecter) DeleteObjectsByAppAccount(ctx any, siaAppAccountID any) *MockSiaService_DeleteObjectsByAppAccount_Call {
-	return &MockSiaService_DeleteObjectsByAppAccount_Call{Call: _e.mock.On("DeleteObjectsByAppAccount", ctx, siaAppAccountID)}
-}
-
-func (_c *MockSiaService_DeleteObjectsByAppAccount_Call) Run(run func(ctx context.Context, siaAppAccountID uint)) *MockSiaService_DeleteObjectsByAppAccount_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		var arg0 context.Context
-		if args[0] != nil {
-			arg0 = args[0].(context.Context)
-		}
-		var arg1 uint
-		if args[1] != nil {
-			arg1 = args[1].(uint)
-		}
-		run(
-			arg0,
-			arg1,
-		)
-	})
-	return _c
-}
-
-func (_c *MockSiaService_DeleteObjectsByAppAccount_Call) Return(err error) *MockSiaService_DeleteObjectsByAppAccount_Call {
-	_c.Call.Return(err)
-	return _c
-}
-
-func (_c *MockSiaService_DeleteObjectsByAppAccount_Call) RunAndReturn(run func(ctx context.Context, siaAppAccountID uint) error) *MockSiaService_DeleteObjectsByAppAccount_Call {
 	_c.Call.Return(run)
 	return _c
 }
@@ -1788,6 +1732,69 @@ func (_c *MockSiaService_PruneSlabs_Call) Return(err error) *MockSiaService_Prun
 }
 
 func (_c *MockSiaService_PruneSlabs_Call) RunAndReturn(run func(ctx context.Context, siaAppAccountID uint) error) *MockSiaService_PruneSlabs_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
+// PruneSlabsBefore provides a mock function for the type MockSiaService
+func (_mock *MockSiaService) PruneSlabsBefore(ctx context.Context, siaAppAccountID uint, before time.Time) error {
+	ret := _mock.Called(ctx, siaAppAccountID, before)
+
+	if len(ret) == 0 {
+		panic("no return value specified for PruneSlabsBefore")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, uint, time.Time) error); ok {
+		r0 = returnFunc(ctx, siaAppAccountID, before)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// MockSiaService_PruneSlabsBefore_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'PruneSlabsBefore'
+type MockSiaService_PruneSlabsBefore_Call struct {
+	*mock.Call
+}
+
+// PruneSlabsBefore is a helper method to define mock.On call
+//   - ctx context.Context
+//   - siaAppAccountID uint
+//   - before time.Time
+func (_e *MockSiaService_Expecter) PruneSlabsBefore(ctx any, siaAppAccountID any, before any) *MockSiaService_PruneSlabsBefore_Call {
+	return &MockSiaService_PruneSlabsBefore_Call{Call: _e.mock.On("PruneSlabsBefore", ctx, siaAppAccountID, before)}
+}
+
+func (_c *MockSiaService_PruneSlabsBefore_Call) Run(run func(ctx context.Context, siaAppAccountID uint, before time.Time)) *MockSiaService_PruneSlabsBefore_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 uint
+		if args[1] != nil {
+			arg1 = args[1].(uint)
+		}
+		var arg2 time.Time
+		if args[2] != nil {
+			arg2 = args[2].(time.Time)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+		)
+	})
+	return _c
+}
+
+func (_c *MockSiaService_PruneSlabsBefore_Call) Return(err error) *MockSiaService_PruneSlabsBefore_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *MockSiaService_PruneSlabsBefore_Call) RunAndReturn(run func(ctx context.Context, siaAppAccountID uint, before time.Time) error) *MockSiaService_PruneSlabsBefore_Call {
 	_c.Call.Return(run)
 	return _c
 }
