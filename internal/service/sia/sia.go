@@ -684,13 +684,38 @@ func (s *SiaService) findPrunableSlabs(ctx context.Context, siaAppAccountID uint
 	return s.findSlabIDs(ctx, siaAppAccountID, &before)
 }
 
-func (s *SiaService) findSlabIDs(ctx context.Context, siaAppAccountID uint, before *time.Time) ([]string, error) {
-	var orphanedSlabs []siaDB.SiaSlab
-
-	subQuery := s.DB().Model(&siaDB.SiaObjectSlab{}).
+// slabObjectRefs is the subquery of slab rows that a live object references.
+func (s *SiaService) slabObjectRefs() *gorm.DB {
+	return s.DB().Model(&siaDB.SiaObjectSlab{}).
 		Select("sia_object_slabs.sia_slab_id").
 		Joins("JOIN sia_objects ON sia_objects.id = sia_object_slabs.sia_object_id AND sia_objects.deleted_at IS NULL").
 		Where("sia_object_slabs.deleted_at IS NULL")
+}
+
+// deletePrunableSlab soft deletes the app account's slab row only while it is
+// still prunable, applying the same predicate as the scan. It reports whether
+// the row was deleted.
+func (s *SiaService) deletePrunableSlab(ctx context.Context, siaAppAccountID uint, slabID string, before time.Time) (bool, error) {
+	var deleted bool
+	err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+		res := tx.
+			Where("sia_app_account_id = ? AND slab_id = ?", siaAppAccountID, slabID).
+			Where("updated_at < ?", before).
+			Where("id NOT IN (?)", s.slabObjectRefs()).
+			Delete(&siaDB.SiaSlab{})
+		deleted = res.RowsAffected > 0
+		return res
+	})
+	if err != nil {
+		return false, err
+	}
+	return deleted, nil
+}
+
+func (s *SiaService) findSlabIDs(ctx context.Context, siaAppAccountID uint, before *time.Time) ([]string, error) {
+	var orphanedSlabs []siaDB.SiaSlab
+
+	subQuery := s.slabObjectRefs()
 
 	err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
 		query := tx.
@@ -732,10 +757,6 @@ func (s *SiaService) PruneSlabsBefore(ctx context.Context, siaAppAccountID uint,
 	ctx, span := core.TraceMethod(ctx, "SiaService.PruneSlabsBefore")
 	defer span.End()
 
-	if before.IsZero() {
-		before = time.Now().Add(-api.DefaultSlabPruneCutoff)
-	}
-
 	prunableSlabIDs, err := s.findPrunableSlabs(ctx, siaAppAccountID, before)
 	if err != nil {
 		return fmt.Errorf("failed to find prunable slabs: %w", err)
@@ -749,19 +770,28 @@ func (s *SiaService) PruneSlabsBefore(ctx context.Context, siaAppAccountID uint,
 	uploadSvc := core.GetService[core.UploadService](s.Context(), core.UPLOAD_SERVICE)
 
 	for _, slabID := range prunableSlabIDs {
-		// 3a. Delete this app account's slab record
-		if err := s.DeleteSlab(ctx, siaAppAccountID, slabID); err != nil {
+		// 3a. Delete this app account's slab record, but only while it is still
+		// prunable: a concurrent re-pin or object registration between the scan
+		// and here wins, and then nothing is released.
+		deleted, err := s.deletePrunableSlab(ctx, siaAppAccountID, slabID, before)
+		if err != nil {
 			s.Logger().Error("failed to delete slab record",
 				zap.String("slabID", slabID),
 				zap.Uint("appAccountID", siaAppAccountID),
 				zap.Error(err))
 			continue
 		}
+		if !deleted {
+			s.Logger().Debug("slab was re-pinned or referenced before prune",
+				zap.String("slabID", slabID),
+				zap.Uint("appAccountID", siaAppAccountID))
+			continue
+		}
 
 		// 3b. Does ANY other app account still track this slab? If so, indexd
 		// kept the slab pinned for that account and only unlinked ours.
 		var stillInUse bool
-		err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+		err = db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
 			var count int64
 			result := tx.Model(&siaDB.SiaSlab{}).
 				Where("slab_id = ? AND sia_app_account_id != ? AND deleted_at IS NULL", slabID, siaAppAccountID).

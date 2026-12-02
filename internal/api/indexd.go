@@ -308,21 +308,30 @@ func (a *API) withRecordingProxy(c echo.Context, onSuccess func(userID uint)) {
 
 // pruneCutoff mirrors the cutoff indexd's POST /slabs/prune applies: the
 // 'before' query parameter in RFC3339(Nano), as indexd's own client sends it
-// (api.WithBefore), or indexd's default window when absent. An unparseable
-// value does not reach local prune: indexd rejects it with 400 first.
-func pruneCutoff(c echo.Context) time.Time {
-	if raw := c.QueryParam("before"); raw != "" {
-		if before, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-			return before
-		}
+// (api.WithBefore), or indexd's default window when absent. It reports false
+// when the request carries a 'before' that cannot be parsed: indexd rejects
+// that request itself, so the local mirror must not guess a cutoff.
+func pruneCutoff(c echo.Context) (time.Time, bool) {
+	raw := c.QueryParam("before")
+	if raw == "" {
+		return time.Now().Add(-indexdAPI.DefaultSlabPruneCutoff), true
 	}
-	return time.Now().Add(-indexdAPI.DefaultSlabPruneCutoff)
+	before, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return before, true
 }
 
 func (a *API) pruneSlabsHandler(c echo.Context) error {
 	ctx, span := core.TraceMethod(c.Request().Context(), "API.pruneSlabsHandler")
 	defer span.End()
 	c.SetRequest(c.Request().WithContext(ctx))
+
+	// Resolve the cutoff before proxying: indexd computes its own cutoff while
+	// handling the request, so resolving ours afterwards would give a newer
+	// cutoff and could prune slabs indexd kept.
+	cutoff, cutoffOK := pruneCutoff(c)
 
 	recorder := newResponseRecorder(c.Response().Writer)
 	c.Response().Writer = recorder
@@ -333,11 +342,16 @@ func (a *API) pruneSlabsHandler(c echo.Context) error {
 	if recorder.statusCode >= 400 {
 		return nil
 	}
+	if !cutoffOK {
+		a.Logger().Warn("skipping local slab prune: unparseable before cutoff",
+			zap.String("before", c.QueryParam("before")))
+		return nil
+	}
 
 	// Delegate to SiaService for the local mirror of indexd's prune, using the
 	// same cutoff indexd applied.
 	if appAccountID, ok := getSiaAppAccountID(c); ok {
-		if err := a.siaSvc.PruneSlabsBefore(ctx, appAccountID, pruneCutoff(c)); err != nil {
+		if err := a.siaSvc.PruneSlabsBefore(ctx, appAccountID, cutoff); err != nil {
 			a.Logger().Error("failed to prune slabs",
 				zap.Uint("appAccountID", appAccountID),
 				zap.Error(err))

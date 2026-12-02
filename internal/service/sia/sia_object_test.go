@@ -371,6 +371,47 @@ func TestPruneSlabsBefore_ZeroCutoffStaysZero(t *testing.T) {
 	}, TestOptions)
 }
 
+// TestDeletePrunableSlab_AppliesPredicate checks the delete enforces the same
+// predicate as the scan, so a slab re-pinned or referenced after the scan is
+// not pruned from a stale snapshot.
+func TestDeletePrunableSlab_AppliesPredicate(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		siaSvc := core.GetService[*SiaService](ctx, pluginCore.SIA_SERVICE)
+
+		account, err := siaSvc.RegisterAccount(ctx, 1)
+		require.NoError(tb, err)
+
+		appAccount, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
+		require.NoError(tb, err)
+
+		cutoff := time.Now().Add(-72 * time.Hour)
+
+		youngSlab := generateSlabID()
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, youngSlab))
+
+		oldSlab := generateSlabID()
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, oldSlab))
+		backdateSlab(tb, ctx, oldSlab, 100*time.Hour)
+
+		referencedSlab := generateSlabID()
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, referencedSlab))
+		require.NoError(tb, siaSvc.RegisterObject(ctx, appAccount.ID, "obj1", []string{referencedSlab}))
+		backdateSlab(tb, ctx, referencedSlab, 100*time.Hour)
+
+		deleted, err := siaSvc.deletePrunableSlab(ctx, appAccount.ID, youngSlab, cutoff)
+		require.NoError(tb, err)
+		assert.False(tb, deleted, "a young slab is not prunable")
+
+		deleted, err = siaSvc.deletePrunableSlab(ctx, appAccount.ID, referencedSlab, cutoff)
+		require.NoError(tb, err)
+		assert.False(tb, deleted, "a referenced slab is not prunable")
+
+		deleted, err = siaSvc.deletePrunableSlab(ctx, appAccount.ID, oldSlab, cutoff)
+		require.NoError(tb, err)
+		assert.True(tb, deleted, "an old unreferenced slab is prunable")
+	}, TestOptions)
+}
+
 func TestPruneSlabsBefore_KeepsReferencedOldSlab(t *testing.T) {
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
