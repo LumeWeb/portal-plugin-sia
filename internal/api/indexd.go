@@ -106,9 +106,12 @@ func (a *API) pinAndRecord(c echo.Context, dataSize uint64, knownHash core.Stora
 			continue
 		}
 
-		// The reservation covers the whole request. The first pin we record
-		// commits it: the quota service releases the reservation and records
-		// that pin's usage in one step.
+		// The reservation is a hold for the whole request. The first pin we
+		// record consumes it: the quota service releases the hold and books
+		// that pin's own usage in one step (handleReservationWithUsage). Every
+		// later pin is booked through the plain path instead
+		// (handleStorageObjectPinned records usage directly when the
+		// reservation UUID is nil), so passing nil here is not skipped billing.
 		var passReservationID *string
 		if recorded == 0 {
 			passReservationID = reservationID
