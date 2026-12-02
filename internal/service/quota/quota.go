@@ -239,7 +239,7 @@ func (s *QuotaService) ProvisionAccount(ctx context.Context, userID uint) error 
 
 			quotaReq := accounts.PutQuotaRequest{
 				Description:     fmt.Sprintf("Portal user %d", userID),
-				MaxPinnedData:   math.MaxInt64 - 1,
+				MaxPinnedData:   internalPkg.MaxPinnedDataSafeForJS,
 				TotalUses:       math.MaxInt32,
 				FundTargetBytes: &fundTargetBytes,
 			}
@@ -381,15 +381,9 @@ func (s *QuotaService) EnforceFundingTarget(ctx context.Context, userID uint) er
 				fundTargetBytes = 0
 			}
 
-			// Skip update if unchanged
-			if fundTargetBytes == account.FundTargetBytes {
-				s.Logger().Debug("enforce funding target: skipping update, unchanged",
-					zap.Uint("userID", userID),
-					zap.Uint64("fundTargetBytes", fundTargetBytes),
-				)
-				return nil
-			}
-
+			// Always go through UpdateFundTargetBytes. Besides the funding target,
+			// it clamps legacy MaxPinnedData values that the wasm SDK cannot
+			// decode, and skips the indexd write when neither value changed.
 			s.Logger().Debug("updating fund target bytes", zap.Uint("userID", userID), zap.Uint64("fundTargetBytes", fundTargetBytes))
 
 			if err := s.siaService.UpdateFundTargetBytes(ctx, userID, fundTargetBytes); err != nil {

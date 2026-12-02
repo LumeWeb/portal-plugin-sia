@@ -3,7 +3,6 @@ package quota
 import (
 	"context"
 	"errors"
-	"math"
 	"testing"
 	"time"
 
@@ -150,7 +149,7 @@ func TestProvisionAccount_Success(t *testing.T) {
 	opts, mockAdmin := quotaTestOptionsWithMockAdmin(t)
 
 	mockAdmin.EXPECT().PutQuota(mock.Anything, "user-1", mock.MatchedBy(func(req accounts.PutQuotaRequest) bool {
-		return req.MaxPinnedData == math.MaxInt64-1
+		return req.MaxPinnedData == internal.MaxPinnedDataSafeForJS
 	})).Return(nil)
 	mockAdmin.EXPECT().AddAppConnectKey(mock.Anything, mock.AnythingOfType("accounts.AppConnectKeyRequest")).Return(accounts.ConnectKey{
 		Key: "test-connect-key",
@@ -339,15 +338,20 @@ func TestEnforceFundingTarget_AppliesCalculateFundTargetBytes(t *testing.T) {
 	mockQuotaSvc.EXPECT().CheckUploadQuota(mock.Anything, mock.Anything, mock.Anything).Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
 	mockQuotaSvc.EXPECT().CheckDownloadQuota(mock.Anything, mock.Anything, mock.Anything).Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
 
-	// UpdateFundTargetBytes reads existing quota first (PutQuota is full replace)
+	// UpdateFundTargetBytes reads existing quota first (PutQuota is full replace).
+	// Simulate an older account provisioned above the wasm SDK's safe integer
+	// range; the rewrite must clamp it.
 	mockAdmin.EXPECT().Quota(mock.Anything, quotaKey).Return(accounts.Quota{
-		Key:         quotaKey,
-		Description: "test quota",
+		Key:           quotaKey,
+		Description:   "test quota",
+		MaxPinnedData: internal.MaxPinnedDataSafeForJS + 1,
 	}, nil).Maybe()
 
-	// capture the PutQuota request to verify FundTargetBytes
+	// capture the PutQuota request to verify FundTargetBytes and the clamp
 	mockAdmin.EXPECT().PutQuota(mock.Anything, quotaKey, mock.MatchedBy(func(req accounts.PutQuotaRequest) bool {
-		return req.FundTargetBytes != nil && *req.FundTargetBytes == expectedFundTargetBytes
+		return req.FundTargetBytes != nil &&
+			*req.FundTargetBytes == expectedFundTargetBytes &&
+			req.MaxPinnedData == internal.MaxPinnedDataSafeForJS
 	})).Return(nil).Once()
 
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
@@ -784,8 +788,9 @@ func TestEnforceFundingTarget_ZeroBandwidthFailsClosed(t *testing.T) {
 
 	mockQuotaSvc.EXPECT().GetConfigManager().Return(mockCM).Maybe()
 	mockAdmin.EXPECT().Quota(mock.Anything, quotaKey).Return(accounts.Quota{
-		Key:         quotaKey,
-		Description: "test quota",
+		Key:             quotaKey,
+		Description:     "test quota",
+		FundTargetBytes: 1 << 30,
 	}, nil).Maybe()
 	mockAdmin.EXPECT().PutQuota(mock.Anything, quotaKey, mock.MatchedBy(func(req accounts.PutQuotaRequest) bool {
 		return req.FundTargetBytes != nil && *req.FundTargetBytes == 0
@@ -811,8 +816,9 @@ func TestEnforceFundingTarget_NoActiveContractsZeroesTarget(t *testing.T) {
 
 	mockQuotaSvc.EXPECT().GetConfigManager().Return(newTestConfigManager(userID, 120*1<<30)).Once()
 	mockAdmin.EXPECT().Quota(mock.Anything, quotaKey).Return(accounts.Quota{
-		Key:         quotaKey,
-		Description: "test quota",
+		Key:             quotaKey,
+		Description:     "test quota",
+		FundTargetBytes: 1 << 30,
 	}, nil).Maybe()
 	mockAdmin.EXPECT().PutQuota(mock.Anything, quotaKey, mock.MatchedBy(func(req accounts.PutQuotaRequest) bool {
 		return req.FundTargetBytes != nil && *req.FundTargetBytes == 0
@@ -824,6 +830,94 @@ func TestEnforceFundingTarget_NoActiveContractsZeroesTarget(t *testing.T) {
 
 		quotaSvc := core.GetService[pluginCore.QuotaService](ctx, pluginCore.QUOTA_SERVICE)
 		require.NoError(tb, quotaSvc.EnforceFundingTarget(context.Background(), userID))
+	}, opts)
+}
+
+// Existing accounts whose funding target is already correct must still have
+// their legacy pinned-data limit clamped for the wasm SDK.
+func TestEnforceFundingTarget_ClampsUnsafeLimitWhenTargetUnchanged(t *testing.T) {
+	opts, mockAdmin, mockQuotaSvc := quotaTestOptionsWithMockAdminAndQuotaCoreHandle(t)
+
+	userID := uint(705)
+	quotaKey := "user-705"
+	expectedFundTargetBytes := internal.CalculateFundTargetBytes(
+		1, internal.BandwidthBytesPerInterval(testBandwidthBytesPerSec))
+
+	mockQuotaSvc.EXPECT().GetConfigManager().
+		Return(newTestConfigManager(userID, 120*1<<30)).Once()
+	mockQuotaSvc.EXPECT().CheckStorageQuota(mock.Anything, mock.Anything, mock.Anything).
+		Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
+	mockQuotaSvc.EXPECT().CheckUploadQuota(mock.Anything, mock.Anything, mock.Anything).
+		Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
+	mockQuotaSvc.EXPECT().CheckDownloadQuota(mock.Anything, mock.Anything, mock.Anything).
+		Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
+
+	mockAdmin.EXPECT().Quota(mock.Anything, quotaKey).Return(accounts.Quota{
+		Key:             quotaKey,
+		Description:     "test quota",
+		FundTargetBytes: expectedFundTargetBytes,
+		MaxPinnedData:   internal.MaxPinnedDataSafeForJS + 1,
+	}, nil).Once()
+	mockAdmin.EXPECT().PutQuota(mock.Anything, quotaKey, mock.MatchedBy(func(req accounts.PutQuotaRequest) bool {
+		return req.FundTargetBytes != nil &&
+			*req.FundTargetBytes == expectedFundTargetBytes &&
+			req.MaxPinnedData == internal.MaxPinnedDataSafeForJS
+	})).Return(nil).Once()
+
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		account := &siaDB.SiaAccount{
+			UserID:          userID,
+			QuotaKey:        quotaKey,
+			FundTargetBytes: expectedFundTargetBytes,
+		}
+		require.NoError(tb, ctx.DB().Create(account).Error)
+
+		quotaSvc := core.GetService[pluginCore.QuotaService](ctx, pluginCore.QUOTA_SERVICE)
+		quotaSvc.(*QuotaService).activeContractCount.Store(1)
+		require.NoError(tb, quotaSvc.EnforceFundingTarget(context.Background(), userID))
+	}, opts)
+}
+
+// If indexd already has the right target, reconcile the local row without
+// rewriting the quota. ConnectQuotaCheck reads the local value.
+func TestEnforceFundingTarget_ReconcilesLocalTargetWhenIndexdMatches(t *testing.T) {
+	opts, mockAdmin, mockQuotaSvc := quotaTestOptionsWithMockAdminAndQuotaCoreHandle(t)
+
+	userID := uint(706)
+	quotaKey := "user-706"
+	expectedFundTargetBytes := internal.CalculateFundTargetBytes(
+		1, internal.BandwidthBytesPerInterval(testBandwidthBytesPerSec))
+
+	mockQuotaSvc.EXPECT().GetConfigManager().
+		Return(newTestConfigManager(userID, 120*1<<30)).Once()
+	mockQuotaSvc.EXPECT().CheckStorageQuota(mock.Anything, mock.Anything, mock.Anything).
+		Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
+	mockQuotaSvc.EXPECT().CheckUploadQuota(mock.Anything, mock.Anything, mock.Anything).
+		Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
+	mockQuotaSvc.EXPECT().CheckDownloadQuota(mock.Anything, mock.Anything, mock.Anything).
+		Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
+
+	mockAdmin.EXPECT().Quota(mock.Anything, quotaKey).Return(accounts.Quota{
+		Key:             quotaKey,
+		Description:     "test quota",
+		FundTargetBytes: expectedFundTargetBytes,
+		MaxPinnedData:   internal.MaxPinnedDataSafeForJS,
+	}, nil).Once()
+
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		account := &siaDB.SiaAccount{
+			UserID:   userID,
+			QuotaKey: quotaKey,
+		}
+		require.NoError(tb, ctx.DB().Create(account).Error)
+
+		quotaSvc := core.GetService[pluginCore.QuotaService](ctx, pluginCore.QUOTA_SERVICE)
+		quotaSvc.(*QuotaService).activeContractCount.Store(1)
+		require.NoError(tb, quotaSvc.EnforceFundingTarget(context.Background(), userID))
+
+		var got siaDB.SiaAccount
+		require.NoError(tb, ctx.DB().First(&got, account.ID).Error)
+		assert.Equal(tb, expectedFundTargetBytes, got.FundTargetBytes)
 	}, opts)
 }
 
