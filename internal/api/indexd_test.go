@@ -1,7 +1,10 @@
 package api
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -9,16 +12,21 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	pluginCore "go.lumeweb.com/portal-plugin-sia/core"
+	"go.lumeweb.com/portal-plugin-sia/internal"
 	"go.lumeweb.com/portal-plugin-sia/internal/db"
 	siaMocks "go.lumeweb.com/portal-plugin-sia/internal/testing/mocks"
 	"go.lumeweb.com/portal/core"
 	coreTesting "go.lumeweb.com/portal/core/testing"
 	coreMocks "go.lumeweb.com/portal/core/testing/mocks"
+	"go.lumeweb.com/portal/db/models"
+	"go.lumeweb.com/portal/event"
 	"go.sia.tech/core/types"
 	indexdApp "go.sia.tech/indexd/api/app"
 	"go.sia.tech/indexd/sharing"
 	"go.sia.tech/indexd/slabs"
+	"go.uber.org/zap"
 	"gorm.io/gorm"
 )
 
@@ -217,6 +225,128 @@ func TestPruneSlabs_DefaultsToIndexdWindow(t *testing.T) {
 
 		resp := helper.makeSignedRequest(http.MethodPost, "/slabs/prune", sk, nil)
 		assert.Equal(t, http.StatusNoContent, resp.Code)
+	}, TestOptions)
+}
+
+// TestSlabPinRecords_PerSlabSizes covers the ledger side of batch pinning:
+// each pinned slab gets its own record, sized from its own params rather than
+// the batch total, and repeat pins of one slab collapse to a single record
+// (indexd keeps one association per account and slab).
+func TestSlabPinRecords_PerSlabSizes(t *testing.T) {
+	batch := twoSlabBatch(t)
+	paramsByID := slabPinParamsByID(batch)
+
+	slabIDs := []slabs.SlabID{batch[0].Digest(), batch[1].Digest(), batch[0].Digest()}
+	records := slabPinRecords(paramsByID, slabIDs, zap.NewNop())
+
+	require.Len(t, records, 2, "one record per distinct slab, not per requested pin")
+
+	for i, record := range records {
+		param := batch[i]
+
+		expectedHash, err := internal.NewSiaHash(param.Digest().String())
+		require.NoError(t, err)
+
+		assert.Equal(t, expectedHash.Multihash(), record.storageHash.Multihash())
+		assert.Equal(t, pluginCore.MimeTypeSiaSlab, record.mimeType)
+		assert.Equal(t, param.DataSize(), record.size)
+		assert.Equal(t, uint64(param.MinShards), record.metadata.MinShards)
+		assert.Equal(t, uint64(len(param.Sectors)), record.metadata.TotalSectors)
+		assert.Equal(t, param.DataSize(), record.metadata.DataSize)
+		assert.Equal(t, param.Size(), record.metadata.TotalSize)
+	}
+}
+
+// TestSlabPinRecords_SkipsUnknownSlab makes sure a reported slab we cannot size
+// is left out of billing instead of being billed with a guessed size.
+func TestSlabPinRecords_SkipsUnknownSlab(t *testing.T) {
+	paramsByID := slabPinParamsByID(twoSlabBatch(t))
+
+	records := slabPinRecords(paramsByID, []slabs.SlabID{slabs.SlabID(newTestHash256(0xFF))}, zap.NewNop())
+
+	assert.Empty(t, records)
+}
+
+// TestUnpinSlab_ReleasesOnlyThatSlab checks that deleting one slab from a
+// batch resolves to that slab's own pin and upload, so it releases that slab's
+// bytes and leaves the rest of the batch accounted for.
+func TestUnpinSlab_ReleasesOnlyThatSlab(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		helper := newMockHelper(t, ctx)
+
+		param := newTestSlabPinParams(t)
+
+		// Register these before setupSignedAccount: it adds broad Maybe()
+		// expectations for the same calls, and the first matching expectation
+		// wins.
+		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
+
+		// Match the slab's own hash: a loose matcher would pass even if the
+		// handler looked up a different slab's pin.
+		expectedHash, err := internal.NewSiaHash(param.Digest().String())
+		require.NoError(tb, err)
+		mockPinSvc.EXPECT().GetPinByHash(mock.Anything, mock.MatchedBy(func(h core.StorageHash) bool {
+			return h != nil && bytes.Equal(h.Multihash(), expectedHash.Multihash())
+		}), TestUserID).
+			Return(&models.Pin{
+				Model:    gorm.Model{ID: 7},
+				UserID:   TestUserID,
+				UploadID: 7,
+			}, nil).Once()
+
+		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
+		mockUploadSvc.EXPECT().GetUploadByID(mock.Anything, uint(7)).
+			Return(&models.Upload{
+				Model:  gorm.Model{ID: 7},
+				UserID: TestUserID,
+				Size:   param.DataSize(),
+			}, nil).Once()
+
+		var deletedPinID uint
+		mockPinSvc.EXPECT().DeletePin(mock.Anything, mock.AnythingOfType("uint")).
+			Run(func(_ context.Context, pinID uint) {
+				deletedPinID = pinID
+			}).Return(nil).Once()
+
+		var unpinnedPin *models.Pin
+		core.Listen(ctx, event.EVENT_STORAGE_OBJECT_UNPINNED, func(e *core.CoreEvent[event.StorageObjectUnpinnedEvent]) error {
+			unpinnedPin = e.Data.Pin
+			return nil
+		})
+
+		sk, _ := helper.setupSignedAccount()
+
+		resp := helper.makeSignedRequest(http.MethodDelete, "/slabs/"+formatSlabID(param), sk, nil)
+		assert.Equal(t, http.StatusNoContent, resp.Code)
+
+		assert.Equal(t, uint(7), deletedPinID, "unpin must remove only this slab's pin")
+		require.NotNil(t, unpinnedPin, "unpinning a slab must release its storage usage")
+		assert.Equal(t, uint(7), unpinnedPin.UploadID)
+	}, TestOptions)
+}
+
+// TestPinSlab_RecordFailureKeepsUpstreamResponse: the proxied response is
+// already streamed to the client when a record fails, so returning an error
+// there appends error JSON to a committed 200 and breaks the client's parse.
+func TestPinSlab_RecordFailureKeepsUpstreamResponse(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		helper := newMockHelper(t, ctx)
+
+		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
+		mockUploadSvc.EXPECT().SaveUpload(mock.Anything, mock.Anything).Return(errors.New("db down"))
+
+		sk, _ := helper.setupSignedAccount()
+		params := newTestSlabPinParams(t)
+
+		resp := helper.makeSignedRequest(http.MethodPost, "/slabs", sk,
+			mustMarshalJSON(t, []slabs.SlabPinParams{params}))
+
+		assert.Equal(t, http.StatusOK, resp.Code)
+
+		var slabIDs []slabs.SlabID
+		require.NoError(tb, json.Unmarshal(resp.Body.Bytes(), &slabIDs),
+			"a failed record must not append an error body to the proxied response")
+		assert.Len(t, slabIDs, 1)
 	}, TestOptions)
 }
 

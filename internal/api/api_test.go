@@ -41,10 +41,15 @@ func TestMain(m *testing.M) {
 
 	// POST /slabs - Pin Slabs
 	mux.HandleFunc("POST /slabs", func(w http.ResponseWriter, r *http.Request) {
+		var params []slabs.SlabPinParams
+		if err := json.NewDecoder(r.Body).Decode(&params); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+
 		w.Header().Set("Content-Type", "application/json")
 		encoder := json.NewEncoder(w)
-		slabID := slabs.SlabID(types.Hash256{1, 2, 3})
-		encoder.Encode([]slabs.SlabID{slabID})
+		encoder.Encode(pinnedSlabIDs(params))
 	})
 
 	// POST /objects - Pin Object
@@ -358,6 +363,17 @@ func requireSharingKeyAuth(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	return true
+}
+
+// pinnedSlabIDs mimics indexd's POST /slabs response: one slab ID per pin param,
+// in request order, duplicates included. indexd's store appends slab.Digest()
+// for each param as it pins them.
+func pinnedSlabIDs(params []slabs.SlabPinParams) []slabs.SlabID {
+	ids := make([]slabs.SlabID, 0, len(params))
+	for _, param := range params {
+		ids = append(ids, param.Digest())
+	}
+	return ids
 }
 
 func fakeIndexdAuthConnectHTML(name, description, logoURL, callbackURL string) string {
