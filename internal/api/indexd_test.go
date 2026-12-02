@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,12 +10,15 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	pluginCore "go.lumeweb.com/portal-plugin-sia/core"
 	"go.lumeweb.com/portal-plugin-sia/internal/db"
 	siaMocks "go.lumeweb.com/portal-plugin-sia/internal/testing/mocks"
 	"go.lumeweb.com/portal/core"
 	coreTesting "go.lumeweb.com/portal/core/testing"
 	coreMocks "go.lumeweb.com/portal/core/testing/mocks"
+	"go.lumeweb.com/portal/db/models"
+	"go.lumeweb.com/portal/event"
 	"go.sia.tech/core/types"
 	indexdApp "go.sia.tech/indexd/api/app"
 	"go.sia.tech/indexd/sharing"
@@ -217,6 +221,57 @@ func TestPruneSlabs_DefaultsToIndexdWindow(t *testing.T) {
 
 		resp := helper.makeSignedRequest(http.MethodPost, "/slabs/prune", sk, nil)
 		assert.Equal(t, http.StatusNoContent, resp.Code)
+	}, TestOptions)
+}
+
+// TestUnpinSlab_ReleasesOnlyThatSlab checks that deleting one slab from a
+// batch resolves to that slab's own pin and upload, so it releases that slab's
+// bytes and leaves the rest of the batch accounted for.
+func TestUnpinSlab_ReleasesOnlyThatSlab(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		helper := newMockHelper(t, ctx)
+
+		param := newTestSlabPinParams(t)
+
+		// Register these before setupSignedAccount: it adds broad Maybe()
+		// expectations for the same calls, and the first matching expectation
+		// wins.
+		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
+		mockPinSvc.EXPECT().GetPinByHash(mock.Anything, storageHashMatcher(), TestUserID).
+			Return(&models.Pin{
+				Model:    gorm.Model{ID: 7},
+				UserID:   TestUserID,
+				UploadID: 7,
+			}, nil).Once()
+
+		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
+		mockUploadSvc.EXPECT().GetUploadByID(mock.Anything, uint(7)).
+			Return(&models.Upload{
+				Model:  gorm.Model{ID: 7},
+				UserID: TestUserID,
+				Size:   param.DataSize(),
+			}, nil).Once()
+
+		var deletedPinID uint
+		mockPinSvc.EXPECT().DeletePin(mock.Anything, mock.AnythingOfType("uint")).
+			Run(func(_ context.Context, pinID uint) {
+				deletedPinID = pinID
+			}).Return(nil).Once()
+
+		var unpinnedPin *models.Pin
+		core.Listen(ctx, event.EVENT_STORAGE_OBJECT_UNPINNED, func(e *core.CoreEvent[event.StorageObjectUnpinnedEvent]) error {
+			unpinnedPin = e.Data.Pin
+			return nil
+		})
+
+		sk, _ := helper.setupSignedAccount()
+
+		resp := helper.makeSignedRequest(http.MethodDelete, "/slabs/"+formatSlabID(param), sk, nil)
+		assert.Equal(t, http.StatusNoContent, resp.Code)
+
+		assert.Equal(t, uint(7), deletedPinID, "unpin must remove only this slab's pin")
+		require.NotNil(t, unpinnedPin, "unpinning a slab must release its storage usage")
+		assert.Equal(t, uint(7), unpinnedPin.UploadID)
 	}, TestOptions)
 }
 

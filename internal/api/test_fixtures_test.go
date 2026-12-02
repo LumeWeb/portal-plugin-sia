@@ -59,6 +59,19 @@ func newTestSlabPinParams(t testing.TB) slabs.SlabPinParams {
 	}
 }
 
+// twoSlabBatch returns two pin params with different shapes, so per-slab sizes
+// can't be confused with a batch total.
+func twoSlabBatch(t testing.TB) []slabs.SlabPinParams {
+	t.Helper()
+
+	first := newTestSlabPinParams(t) // MinShards 3, 5 sectors
+	second := newTestSlabPinParams(t)
+	second.EncryptionKey = newTestEncryptionKey(0xBB)
+	second.MinShards = 2
+
+	return []slabs.SlabPinParams{first, second}
+}
+
 // newTestPinObjectRequest builds a valid PinObjectRequest with proper
 // cryptographic signatures for the given account's private key.
 // The request references a single slab slice and is signed by sk.
