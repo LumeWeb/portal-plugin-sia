@@ -522,9 +522,15 @@ func (s *SiaService) RegisterSlab(ctx context.Context, siaAppAccountID uint, sla
 	}
 
 	return db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+		// Slab rows are soft deleted, so a plain insert would collide with the
+		// deleted row and silently leave the slab untracked. Revive it instead,
+		// and refresh its age the way indexd's PinSlabs upsert does.
 		return tx.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "sia_app_account_id"}, {Name: "slab_id"}},
-			DoNothing: true,
+			Columns: []clause.Column{{Name: "sia_app_account_id"}, {Name: "slab_id"}},
+			DoUpdates: clause.Assignments(map[string]interface{}{
+				"updated_at": time.Now(),
+				"deleted_at": nil,
+			}),
 		}).Create(slab)
 	})
 }
@@ -547,6 +553,37 @@ func (s *SiaService) ListSlabsByAppAccount(ctx context.Context, siaAppAccountID 
 		return tx.Where("sia_app_account_id = ?", siaAppAccountID).Find(&slabs)
 	})
 	return slabs, err
+}
+
+// UserTracksSlab reports whether any app account of the user still has a live
+// slab row for slabID. A Portal pin belongs to a user while an indexd pin
+// belongs to an app key, so this is the refcount that decides whether unpinning
+// through one app may release the user's pin.
+func (s *SiaService) UserTracksSlab(ctx context.Context, userID uint, slabID string) (bool, error) {
+	ctx, span := core.TraceMethod(ctx, "SiaService.UserTracksSlab")
+	defer span.End()
+
+	account, err := s.GetAccount(ctx, userID)
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to get sia account: %w", err)
+	}
+
+	var count int64
+	err = db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+		return tx.Model(&siaDB.SiaSlab{}).
+			Joins("JOIN sia_app_accounts ON sia_app_accounts.id = sia_slabs.sia_app_account_id").
+			Where("sia_app_accounts.sia_account_id = ? AND sia_app_accounts.deleted_at IS NULL", account.ID).
+			Where("sia_slabs.slab_id = ?", slabID).
+			Count(&count)
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to count slab references: %w", err)
+	}
+
+	return count > 0, nil
 }
 
 func (s *SiaService) DeleteSlabsByAppAccount(ctx context.Context, siaAppAccountID uint) error {

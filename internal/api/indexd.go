@@ -352,6 +352,22 @@ func (a *API) unpinSlabHandler(c echo.Context) error {
 			if err := a.siaSvc.DeleteSlab(ctx2, appAccountID, slabID.String()); err != nil {
 				a.Logger().Error("failed to delete slab record", zap.String("slabID", slabID.String()), zap.Error(err))
 			}
+
+			// The Portal pin belongs to the user, the indexd pin to this app
+			// key. Another app of the same user may still pin this slab, in
+			// which case the user's pin, upload and quota must stay.
+			tracked, err := a.siaSvc.UserTracksSlab(ctx2, userID, slabID.String())
+			if err != nil {
+				// Keep the pin when the refcount is unknown: releasing usage
+				// while the data may still be stored under-reports the user.
+				a.Logger().Error("failed to check slab references; keeping pin",
+					zap.String("slabID", slabID.String()), zap.Uint("userID", userID), zap.Error(err))
+				return
+			}
+			if tracked {
+				UnpinSlabTotal.WithLabelValues(LabelStatusSuccess).Inc()
+				return
+			}
 		}
 
 		a.deletePinAndUpload(ctx2, slabID.String(), userID, c)
