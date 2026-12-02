@@ -261,7 +261,7 @@ func (m *mockHelper) setupSignedAccount() (types.PrivateKey, uint) {
 	mockSiaService.EXPECT().RegisterObject(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("string"), mock.AnythingOfType("[]string")).Return(nil).Maybe()
 	mockSiaService.EXPECT().DeleteObject(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("string")).Return(nil).Maybe()
 	mockSiaService.EXPECT().DeleteSlab(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("string")).Return(nil).Maybe()
-	mockSiaService.EXPECT().UserTracksSlab(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("string")).Return(false, nil).Maybe()
+	mockSiaService.EXPECT().RetireSlab(mock.Anything, mock.AnythingOfType("uint"), mock.AnythingOfType("uint"), mock.AnythingOfType("string")).Return(false, nil).Maybe()
 	mockSiaService.EXPECT().PruneSlabs(mock.Anything, mock.AnythingOfType("uint")).Return(nil).Maybe()
 
 	m.SetupQuotaServiceMocks(TestUserID)

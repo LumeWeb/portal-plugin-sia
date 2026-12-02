@@ -164,7 +164,7 @@ func TestDeleteSlab_OnlyDeletesTarget(t *testing.T) {
 	}, TestOptions)
 }
 
-func TestUserTracksSlab_OtherAppAccountOfSameUser(t *testing.T) {
+func TestRetireSlab_OtherAppAccountStillTracks(t *testing.T) {
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
 
@@ -180,43 +180,23 @@ func TestUserTracksSlab_OtherAppAccountOfSameUser(t *testing.T) {
 		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount2.ID, "slab1"))
 		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount1.ID, "slab2"))
 
-		// Unpinning through app 1 drops its row; app 2 keeps the slab tracked.
-		require.NoError(tb, siaSvc.DeleteSlab(ctx, appAccount1.ID, "slab1"))
-
-		tracked, err := siaSvc.UserTracksSlab(ctx, 1, "slab1")
+		// Retiring app 1's row still leaves app 2 tracking slab1.
+		stillTracked, err := siaSvc.RetireSlab(ctx, 1, appAccount1.ID, "slab1")
 		require.NoError(tb, err)
-		assert.True(tb, tracked)
+		assert.True(tb, stillTracked)
 
-		tracked, err = siaSvc.UserTracksSlab(ctx, 1, "slab2")
+		slabs, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount1.ID)
 		require.NoError(tb, err)
-		assert.True(tb, tracked)
+		assert.Len(tb, slabs, 1, "only the retired slab row is gone")
+		assert.Equal(tb, "slab2", slabs[0].SlabID)
+
+		stillTracked, err = siaSvc.RetireSlab(ctx, 1, appAccount2.ID, "slab1")
+		require.NoError(tb, err)
+		assert.False(tb, stillTracked)
 	}, TestOptions)
 }
 
-func TestUserTracksSlab_AllAppsUnpinned(t *testing.T) {
-	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
-		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
-
-		account, err := siaSvc.RegisterAccount(ctx, 1)
-		require.NoError(tb, err)
-
-		appAccount1, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
-		require.NoError(tb, err)
-		appAccount2, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
-		require.NoError(tb, err)
-
-		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount1.ID, "slab1"))
-		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount2.ID, "slab1"))
-		require.NoError(tb, siaSvc.DeleteSlab(ctx, appAccount1.ID, "slab1"))
-		require.NoError(tb, siaSvc.DeleteSlab(ctx, appAccount2.ID, "slab1"))
-
-		tracked, err := siaSvc.UserTracksSlab(ctx, 1, "slab1")
-		require.NoError(tb, err)
-		assert.False(tb, tracked)
-	}, TestOptions)
-}
-
-func TestUserTracksSlab_IgnoresOtherUsers(t *testing.T) {
+func TestRetireSlab_IgnoresOtherUsers(t *testing.T) {
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
 
@@ -234,20 +214,14 @@ func TestUserTracksSlab_IgnoresOtherUsers(t *testing.T) {
 		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount2.ID, "slab1"))
 
 		// Another user pinning the same slab never keeps this user's pin.
-		require.NoError(tb, siaSvc.DeleteSlab(ctx, appAccount1.ID, "slab1"))
-
-		tracked, err := siaSvc.UserTracksSlab(ctx, 1, "slab1")
+		stillTracked, err := siaSvc.RetireSlab(ctx, 1, appAccount1.ID, "slab1")
 		require.NoError(tb, err)
-		assert.False(tb, tracked)
+		assert.False(tb, stillTracked)
 
-		tracked, err = siaSvc.UserTracksSlab(ctx, 2, "slab1")
+		// The other user's row is untouched.
+		slabs, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount2.ID)
 		require.NoError(tb, err)
-		assert.True(tb, tracked)
-
-		// A user without a sia account has nothing tracked.
-		tracked, err = siaSvc.UserTracksSlab(ctx, 3, "slab1")
-		require.NoError(tb, err)
-		assert.False(tb, tracked)
+		assert.Len(tb, slabs, 1)
 	}, TestOptions)
 }
 

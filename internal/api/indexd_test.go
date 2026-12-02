@@ -68,7 +68,7 @@ func TestUnpinSlab_KeepsPinWhenOtherAppTracksSlab(t *testing.T) {
 		// The user's other app still pins this slab. Register before
 		// setupSignedAccount: it installs a broad default for the same call.
 		mockSiaService := core.GetService[*siaMocks.MockSiaService](ctx, pluginCore.SIA_SERVICE)
-		mockSiaService.EXPECT().UserTracksSlab(mock.Anything, uint(TestUserID), mock.AnythingOfType("string")).Return(true, nil).Once()
+		mockSiaService.EXPECT().RetireSlab(mock.Anything, uint(TestUserID), uint(1), mock.AnythingOfType("string")).Return(true, nil).Once()
 
 		sk, _ := helper.setupSignedAccount()
 		params := newTestSlabPinParams(t)
@@ -110,7 +110,7 @@ func TestUnpinSlab_KeepsPinWhenRefcountFails(t *testing.T) {
 		helper := newMockHelper(t, ctx)
 
 		mockSiaService := core.GetService[*siaMocks.MockSiaService](ctx, pluginCore.SIA_SERVICE)
-		mockSiaService.EXPECT().UserTracksSlab(mock.Anything, uint(TestUserID), mock.AnythingOfType("string")).Return(false, assert.AnError).Once()
+		mockSiaService.EXPECT().RetireSlab(mock.Anything, uint(TestUserID), uint(1), mock.AnythingOfType("string")).Return(false, assert.AnError).Once()
 
 		sk, _ := helper.setupSignedAccount()
 		params := newTestSlabPinParams(t)

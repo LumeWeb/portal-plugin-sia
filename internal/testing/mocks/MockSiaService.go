@@ -2066,6 +2066,84 @@ func (_c *MockSiaService_RegisterSlab_Call) RunAndReturn(run func(ctx context.Co
 	return _c
 }
 
+// RetireSlab provides a mock function for the type MockSiaService
+func (_mock *MockSiaService) RetireSlab(ctx context.Context, userID uint, siaAppAccountID uint, slabID string) (bool, error) {
+	ret := _mock.Called(ctx, userID, siaAppAccountID, slabID)
+
+	if len(ret) == 0 {
+		panic("no return value specified for RetireSlab")
+	}
+
+	var r0 bool
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, uint, uint, string) (bool, error)); ok {
+		return returnFunc(ctx, userID, siaAppAccountID, slabID)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, uint, uint, string) bool); ok {
+		r0 = returnFunc(ctx, userID, siaAppAccountID, slabID)
+	} else {
+		r0 = ret.Get(0).(bool)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, uint, uint, string) error); ok {
+		r1 = returnFunc(ctx, userID, siaAppAccountID, slabID)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
+}
+
+// MockSiaService_RetireSlab_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RetireSlab'
+type MockSiaService_RetireSlab_Call struct {
+	*mock.Call
+}
+
+// RetireSlab is a helper method to define mock.On call
+//   - ctx context.Context
+//   - userID uint
+//   - siaAppAccountID uint
+//   - slabID string
+func (_e *MockSiaService_Expecter) RetireSlab(ctx any, userID any, siaAppAccountID any, slabID any) *MockSiaService_RetireSlab_Call {
+	return &MockSiaService_RetireSlab_Call{Call: _e.mock.On("RetireSlab", ctx, userID, siaAppAccountID, slabID)}
+}
+
+func (_c *MockSiaService_RetireSlab_Call) Run(run func(ctx context.Context, userID uint, siaAppAccountID uint, slabID string)) *MockSiaService_RetireSlab_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		var arg0 context.Context
+		if args[0] != nil {
+			arg0 = args[0].(context.Context)
+		}
+		var arg1 uint
+		if args[1] != nil {
+			arg1 = args[1].(uint)
+		}
+		var arg2 uint
+		if args[2] != nil {
+			arg2 = args[2].(uint)
+		}
+		var arg3 string
+		if args[3] != nil {
+			arg3 = args[3].(string)
+		}
+		run(
+			arg0,
+			arg1,
+			arg2,
+			arg3,
+		)
+	})
+	return _c
+}
+
+func (_c *MockSiaService_RetireSlab_Call) Return(b bool, err error) *MockSiaService_RetireSlab_Call {
+	_c.Call.Return(b, err)
+	return _c
+}
+
+func (_c *MockSiaService_RetireSlab_Call) RunAndReturn(run func(ctx context.Context, userID uint, siaAppAccountID uint, slabID string) (bool, error)) *MockSiaService_RetireSlab_Call {
+	_c.Call.Return(run)
+	return _c
+}
+
 // SetConfig provides a mock function for the type MockSiaService
 func (_mock *MockSiaService) SetConfig(cfg config.Manager) {
 	_mock.Called(cfg)
@@ -2467,78 +2545,6 @@ func (_c *MockSiaService_UpdateFundingCursor_Call) Return(err error) *MockSiaSer
 }
 
 func (_c *MockSiaService_UpdateFundingCursor_Call) RunAndReturn(run func(ctx context.Context, cursor *db.FundingCursor) error) *MockSiaService_UpdateFundingCursor_Call {
-	_c.Call.Return(run)
-	return _c
-}
-
-// UserTracksSlab provides a mock function for the type MockSiaService
-func (_mock *MockSiaService) UserTracksSlab(ctx context.Context, userID uint, slabID string) (bool, error) {
-	ret := _mock.Called(ctx, userID, slabID)
-
-	if len(ret) == 0 {
-		panic("no return value specified for UserTracksSlab")
-	}
-
-	var r0 bool
-	var r1 error
-	if returnFunc, ok := ret.Get(0).(func(context.Context, uint, string) (bool, error)); ok {
-		return returnFunc(ctx, userID, slabID)
-	}
-	if returnFunc, ok := ret.Get(0).(func(context.Context, uint, string) bool); ok {
-		r0 = returnFunc(ctx, userID, slabID)
-	} else {
-		r0 = ret.Get(0).(bool)
-	}
-	if returnFunc, ok := ret.Get(1).(func(context.Context, uint, string) error); ok {
-		r1 = returnFunc(ctx, userID, slabID)
-	} else {
-		r1 = ret.Error(1)
-	}
-	return r0, r1
-}
-
-// MockSiaService_UserTracksSlab_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'UserTracksSlab'
-type MockSiaService_UserTracksSlab_Call struct {
-	*mock.Call
-}
-
-// UserTracksSlab is a helper method to define mock.On call
-//   - ctx context.Context
-//   - userID uint
-//   - slabID string
-func (_e *MockSiaService_Expecter) UserTracksSlab(ctx any, userID any, slabID any) *MockSiaService_UserTracksSlab_Call {
-	return &MockSiaService_UserTracksSlab_Call{Call: _e.mock.On("UserTracksSlab", ctx, userID, slabID)}
-}
-
-func (_c *MockSiaService_UserTracksSlab_Call) Run(run func(ctx context.Context, userID uint, slabID string)) *MockSiaService_UserTracksSlab_Call {
-	_c.Call.Run(func(args mock.Arguments) {
-		var arg0 context.Context
-		if args[0] != nil {
-			arg0 = args[0].(context.Context)
-		}
-		var arg1 uint
-		if args[1] != nil {
-			arg1 = args[1].(uint)
-		}
-		var arg2 string
-		if args[2] != nil {
-			arg2 = args[2].(string)
-		}
-		run(
-			arg0,
-			arg1,
-			arg2,
-		)
-	})
-	return _c
-}
-
-func (_c *MockSiaService_UserTracksSlab_Call) Return(b bool, err error) *MockSiaService_UserTracksSlab_Call {
-	_c.Call.Return(b, err)
-	return _c
-}
-
-func (_c *MockSiaService_UserTracksSlab_Call) RunAndReturn(run func(ctx context.Context, userID uint, slabID string) (bool, error)) *MockSiaService_UserTracksSlab_Call {
 	_c.Call.Return(run)
 	return _c
 }
