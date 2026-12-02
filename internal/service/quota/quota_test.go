@@ -878,6 +878,49 @@ func TestEnforceFundingTarget_ClampsUnsafeLimitWhenTargetUnchanged(t *testing.T)
 	}, opts)
 }
 
+// If indexd already has the right target, reconcile the local row without
+// rewriting the quota. ConnectQuotaCheck reads the local value.
+func TestEnforceFundingTarget_ReconcilesLocalTargetWhenIndexdMatches(t *testing.T) {
+	opts, mockAdmin, mockQuotaSvc := quotaTestOptionsWithMockAdminAndQuotaCoreHandle(t)
+
+	userID := uint(706)
+	quotaKey := "user-706"
+	expectedFundTargetBytes := internal.CalculateFundTargetBytes(
+		1, internal.BandwidthBytesPerInterval(testBandwidthBytesPerSec))
+
+	mockQuotaSvc.EXPECT().GetConfigManager().
+		Return(newTestConfigManager(userID, 120*1<<30)).Once()
+	mockQuotaSvc.EXPECT().CheckStorageQuota(mock.Anything, mock.Anything, mock.Anything).
+		Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
+	mockQuotaSvc.EXPECT().CheckUploadQuota(mock.Anything, mock.Anything, mock.Anything).
+		Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
+	mockQuotaSvc.EXPECT().CheckDownloadQuota(mock.Anything, mock.Anything, mock.Anything).
+		Return(quotaCore.QuotaCheckResult{Allowed: true}, nil).Maybe()
+
+	mockAdmin.EXPECT().Quota(mock.Anything, quotaKey).Return(accounts.Quota{
+		Key:             quotaKey,
+		Description:     "test quota",
+		FundTargetBytes: expectedFundTargetBytes,
+		MaxPinnedData:   internal.MaxPinnedDataSafeForJS,
+	}, nil).Once()
+
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		account := &siaDB.SiaAccount{
+			UserID:   userID,
+			QuotaKey: quotaKey,
+		}
+		require.NoError(tb, ctx.DB().Create(account).Error)
+
+		quotaSvc := core.GetService[pluginCore.QuotaService](ctx, pluginCore.QUOTA_SERVICE)
+		quotaSvc.(*QuotaService).activeContractCount.Store(1)
+		require.NoError(tb, quotaSvc.EnforceFundingTarget(context.Background(), userID))
+
+		var got siaDB.SiaAccount
+		require.NoError(tb, ctx.DB().First(&got, account.ID).Error)
+		assert.Equal(tb, expectedFundTargetBytes, got.FundTargetBytes)
+	}, opts)
+}
+
 // A transient usage-store error must skip the update so a paying user keeps
 // their previous target instead of being zeroed.
 func TestEnforceFundingTarget_UsageReadErrorSkipsUpdate(t *testing.T) {

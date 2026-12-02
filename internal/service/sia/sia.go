@@ -483,27 +483,28 @@ func (s *SiaService) UpdateFundTargetBytes(ctx context.Context, userID uint, fun
 			// Older accounts were provisioned with a limit above it and would
 			// make the SDK's account() throw until sia-sdk-rs#546 is GA.
 			maxPinnedData := min(existingQuota.MaxPinnedData, internal.MaxPinnedDataSafeForJS)
-			if fundTargetBytes == existingQuota.FundTargetBytes && maxPinnedData == existingQuota.MaxPinnedData {
-				return nil
+			if fundTargetBytes != existingQuota.FundTargetBytes || maxPinnedData != existingQuota.MaxPinnedData {
+				quotaReq := accounts.PutQuotaRequest{
+					Description:     existingQuota.Description,
+					FundTargetBytes: &fundTargetBytes,
+					MaxPinnedData:   maxPinnedData,
+					TotalUses:       existingQuota.TotalUses,
+				}
+
+				if err := s.adminClient.PutQuota(ctx, account.QuotaKey, quotaReq); err != nil {
+					return fmt.Errorf("failed to update indexd quota fundTargetBytes: %w", err)
+				}
 			}
 
-			quotaReq := accounts.PutQuotaRequest{
-				Description:     existingQuota.Description,
-				FundTargetBytes: &fundTargetBytes,
-				MaxPinnedData:   maxPinnedData,
-				TotalUses:       existingQuota.TotalUses,
-			}
-
-			if err := s.adminClient.PutQuota(ctx, account.QuotaKey, quotaReq); err != nil {
-				return fmt.Errorf("failed to update indexd quota fundTargetBytes: %w", err)
-			}
-
-			// Update our local record
-			account.FundTargetBytes = fundTargetBytes
-			if err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
-				return tx.Save(account)
-			}); err != nil {
-				return fmt.Errorf("failed to update sia account fund target: %w", err)
+			// Reconcile the local row even when indexd already matches; the
+			// connect check reads this value.
+			if account.FundTargetBytes != fundTargetBytes {
+				account.FundTargetBytes = fundTargetBytes
+				if err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+					return tx.Save(account)
+				}); err != nil {
+					return fmt.Errorf("failed to update sia account fund target: %w", err)
+				}
 			}
 
 			return nil
