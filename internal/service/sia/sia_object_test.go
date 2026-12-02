@@ -294,6 +294,75 @@ func TestFindOrphanedSlabs_SharedSlabNotOrphanedIfOtherObjectRefs(t *testing.T) 
 	}, TestOptions)
 }
 
+// TestPruneSlabs_KeepsObjectReferences prunes after an object was registered:
+// the object graph must survive. indexd never deletes objects and only unpins
+// slabs no object references, so neither may local prune.
+func TestPruneSlabs_KeepsObjectReferences(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
+
+		account, err := siaSvc.RegisterAccount(ctx, 1)
+		require.NoError(tb, err)
+
+		appAccount, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
+		require.NoError(tb, err)
+
+		slab1 := generateSlabID()
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, slab1))
+		require.NoError(tb, siaSvc.RegisterObject(ctx, appAccount.ID, "obj1", []string{slab1}))
+
+		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
+		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
+		mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, mock.Anything).Return([]*models.Pin{}, nil).Maybe()
+		mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, mock.Anything).Return(nil).Maybe()
+
+		require.NoError(tb, siaSvc.PruneSlabs(ctx, appAccount.ID))
+
+		orphaned, err := siaSvc.FindOrphanedSlabs(ctx, appAccount.ID)
+		require.NoError(tb, err)
+		assert.Empty(tb, orphaned, "objects must survive a prune, so their slabs are not orphans")
+
+		slabs, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount.ID)
+		require.NoError(tb, err)
+		assert.Len(tb, slabs, 1)
+
+		mockPinSvc.AssertNotCalled(tb, "GetAllPinsByHash", mock.Anything, mock.Anything)
+		mockUploadSvc.AssertNotCalled(tb, "DeleteUpload", mock.Anything, mock.Anything)
+	}, TestOptions)
+}
+
+// TestPruneSlabs_DefaultWindowKeepsYoungSlabs covers indexd's age window: a
+// slab pinned within the last 72h is not eligible for pruning, referenced or
+// not, so local prune must leave a young orphan alone.
+func TestPruneSlabs_DefaultWindowKeepsYoungSlabs(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
+
+		account, err := siaSvc.RegisterAccount(ctx, 1)
+		require.NoError(tb, err)
+
+		appAccount, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
+		require.NoError(tb, err)
+
+		slab1 := generateSlabID()
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, slab1))
+
+		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
+		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
+		mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, mock.Anything).Return([]*models.Pin{}, nil).Maybe()
+		mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, mock.Anything).Return(nil).Maybe()
+
+		require.NoError(tb, siaSvc.PruneSlabs(ctx, appAccount.ID))
+
+		slabs, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount.ID)
+		require.NoError(tb, err)
+		assert.Len(tb, slabs, 1, "a slab inside indexd's prune window must survive")
+
+		mockPinSvc.AssertNotCalled(tb, "GetAllPinsByHash", mock.Anything, mock.Anything)
+		mockUploadSvc.AssertNotCalled(tb, "DeleteUpload", mock.Anything, mock.Anything)
+	}, TestOptions)
+}
+
 func TestPruneSlabs_FullyOrphaned_DeletesPinAndUpload(t *testing.T) {
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)
