@@ -51,17 +51,21 @@ func (a *API) alreadyPinned(ctx context.Context, hash core.StorageHash, userID u
 // pinAndRecord proxies a pin request to indexd and records local billing for
 // what indexd confirmed as pinned. dataSize is the pre-flight quota size for the
 // whole request; the per-record sizes come from parseResponse.
-func (a *API) pinAndRecord(c echo.Context, dataSize uint64, knownHash core.StorageHash, parseResponse pinResponseParser) error {
+// The returned error is for failures that happen before the response is
+// streamed. recordFailed reports a pin that could not be recorded after the
+// upstream call already succeeded, so callers can count it as a failure without
+// writing an error into a committed response.
+func (a *API) pinAndRecord(c echo.Context, dataSize uint64, knownHash core.StorageHash, parseResponse pinResponseParser) (recordFailed bool, err error) {
 	userID, err := mcontext.GetUserID(c)
 	if err != nil {
-		return echo.NewHTTPError(http.StatusUnauthorized, "unauthorized")
+		return false, echo.NewHTTPError(http.StatusUnauthorized, "unauthorized")
 	}
 
 	ctx := c.Request().Context()
 
 	if knownHash != nil && a.alreadyPinned(ctx, knownHash, userID) {
 		a.proxyHandler(c)
-		return nil
+		return false, nil
 	}
 
 	// Objects are virtual (dataSize=0): skip quota check and event emission.
@@ -71,7 +75,7 @@ func (a *API) pinAndRecord(c echo.Context, dataSize uint64, knownHash core.Stora
 	if dataSize > 0 {
 		result, err = quota.CheckWithReservation(ctx, a.Context(), quota.CheckTypeStorage, userID, dataSize, quota.CheckStorageQuota)
 		if err != nil {
-			return echo.NewHTTPError(http.StatusPaymentRequired, err.Error())
+			return false, echo.NewHTTPError(http.StatusPaymentRequired, err.Error())
 		}
 
 		if result != nil && result.Reservation != nil {
@@ -87,13 +91,13 @@ func (a *API) pinAndRecord(c echo.Context, dataSize uint64, knownHash core.Stora
 
 	if recorder.statusCode >= 400 {
 		quota.ReleaseReservations(result)
-		return nil
+		return false, nil
 	}
 
 	records, err := parseResponse(recorder)
 	if err != nil {
 		quota.ReleaseReservations(result)
-		return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
+		return false, echo.NewHTTPError(http.StatusInternalServerError, err.Error())
 	}
 
 	recorded := 0
@@ -111,12 +115,13 @@ func (a *API) pinAndRecord(c echo.Context, dataSize uint64, knownHash core.Stora
 		}
 
 		// The response is already streamed to the client at this point, so a
-		// failure here is logged, never returned: an error would rely on Echo
-		// ignoring writes after the response is committed.
+		// failure here is reported to the caller instead of returned: an error
+		// would rely on Echo ignoring writes after the response is committed.
 		if err := a.recordPin(c, userID, rec, passReservationID); err != nil {
 			a.Logger().Error("failed to record pin",
 				zap.String("hash", rec.storageHash.String()),
 				zap.Error(err))
+			recordFailed = true
 			continue
 		}
 		recorded++
@@ -129,7 +134,7 @@ func (a *API) pinAndRecord(c echo.Context, dataSize uint64, knownHash core.Stora
 		a.Logger().Error("failed to enforce funding target", zap.Error(err))
 	}
 
-	return nil
+	return recordFailed, nil
 }
 
 // recordPin persists the upload and pin rows for one pinned object or slab and
@@ -207,7 +212,7 @@ func (a *API) pinSlabHandler(c echo.Context) error {
 
 	c.Request().Body = io.NopCloser(bytes.NewReader(body))
 
-	err = a.pinAndRecord(c, totalDataSize, nil, func(recorder *responseRecorder) ([]pinRecord, error) {
+	recordFailed, err := a.pinAndRecord(c, totalDataSize, nil, func(recorder *responseRecorder) ([]pinRecord, error) {
 		var slabIDs []slabs.SlabID
 		if err := json.Unmarshal(recorder.body.Bytes(), &slabIDs); err != nil || len(slabIDs) == 0 {
 			return nil, fmt.Errorf("failed to parse slab IDs from response")
@@ -227,6 +232,10 @@ func (a *API) pinSlabHandler(c echo.Context) error {
 	if err != nil {
 		PinSlabTotal.WithLabelValues(LabelStatusError).Inc()
 		return err
+	}
+	if recordFailed {
+		PinSlabTotal.WithLabelValues(LabelStatusError).Inc()
+		return nil
 	}
 
 	PinSlabTotal.WithLabelValues(LabelStatusSuccess).Inc()
@@ -317,7 +326,7 @@ func (a *API) pinObjectHandler(c echo.Context) error {
 	// Objects are virtual: they reference slabs that hold the real data.
 	// Storage quota is tracked via the slab pin, not the object pin.
 	// Record 0 bytes to avoid double-counting.
-	err = a.pinAndRecord(c, 0, objectHash, func(recorder *responseRecorder) ([]pinRecord, error) {
+	recordFailed, err := a.pinAndRecord(c, 0, objectHash, func(recorder *responseRecorder) ([]pinRecord, error) {
 		// Register object and its slab relationships after successful proxy
 		if appAccountID, ok := getSiaAppAccountID(c); ok {
 			slabIDs := make([]string, 0, len(req.Slabs))
@@ -357,6 +366,10 @@ func (a *API) pinObjectHandler(c echo.Context) error {
 	if err != nil {
 		PinObjectTotal.WithLabelValues(LabelStatusError).Inc()
 		return err
+	}
+	if recordFailed {
+		PinObjectTotal.WithLabelValues(LabelStatusError).Inc()
+		return nil
 	}
 
 	PinObjectTotal.WithLabelValues(LabelStatusSuccess).Inc()
