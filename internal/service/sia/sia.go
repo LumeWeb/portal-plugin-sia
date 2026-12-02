@@ -226,10 +226,212 @@ func (s *SiaService) DeleteAppAccount(ctx context.Context, siaAccountID uint, ac
 		return fmt.Errorf("failed to delete indexd account: %w", err)
 	}
 
-	// 3. Delete the DB record
-	return db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
-		return tx.Where("id = ? AND sia_account_id = ?", appAccount.ID, siaAccountID).Delete(&siaDB.SiaAppAccount{})
+	// 3. Drop the app's local records and release what only it pinned
+	return s.deleteAppAccountLocal(ctx, appAccount)
+}
+
+// objectLookupChunk bounds the object IDs bound into one lookup, staying under
+// common SQL parameter limits. A variable so tests can shrink it.
+var objectLookupChunk = 500
+
+// deleteAppAccountLocal removes an app account's local objects, slabs and
+// account row, then releases the user's pins for slabs and objects that no
+// remaining app account of the same Sia account tracks. indexd keeps a slab
+// pinned while any other account references it, so only the untracked ones
+// lose their pin.
+//
+// The deletes and the "what is left" reads run in one transaction: deciding
+// after our own rows are gone is what makes two concurrent app deletions
+// release the pin, and a failure rolls the whole step back so a retry still
+// finds the app account.
+func (s *SiaService) deleteAppAccountLocal(ctx context.Context, appAccount siaDB.SiaAppAccount) error {
+	ctx, span := core.TraceMethod(ctx, "SiaService.deleteAppAccountLocal")
+	defer span.End()
+
+	// Resolve the user before anything is deleted; a failure afterwards could
+	// not be retried, because the app account would no longer be found.
+	account, err := s.GetAccountByID(ctx, appAccount.SiaAccountID)
+	if err != nil {
+		return fmt.Errorf("failed to get sia account: %w", err)
+	}
+
+	var releaseSlabs, releaseObjects []string
+
+	err = db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+		// The retry wrapper may run this closure again; a failed attempt must
+		// not carry releases over into the next one.
+		releaseSlabs, releaseObjects = nil, nil
+
+		var slabs []siaDB.SiaSlab
+		if err := tx.Where("sia_app_account_id = ?", appAccount.ID).Find(&slabs).Error; err != nil {
+			tx.AddError(err)
+			return tx
+		}
+		slabIDs := make([]string, 0, len(slabs))
+		for _, slab := range slabs {
+			slabIDs = append(slabIDs, slab.SlabID)
+		}
+
+		var objectIDs []string
+		if err := tx.Model(&siaDB.SiaObject{}).
+			Where("sia_app_account_id = ?", appAccount.ID).
+			Pluck("object_id", &objectIDs).Error; err != nil {
+			tx.AddError(err)
+			return tx
+		}
+
+		// indexd dropped this app's objects with the account; do the same
+		// locally so they cannot keep slabs looking referenced.
+		objectRowIDs := tx.WithContext(ctx).Model(&siaDB.SiaObject{}).
+			Select("id").
+			Where("sia_app_account_id = ?", appAccount.ID)
+
+		if err := tx.Where("sia_object_id IN (?)", objectRowIDs).Delete(&siaDB.SiaObjectSlab{}).Error; err != nil {
+			tx.AddError(err)
+			return tx
+		}
+		if err := tx.Where("sia_app_account_id = ?", appAccount.ID).Delete(&siaDB.SiaObject{}).Error; err != nil {
+			tx.AddError(err)
+			return tx
+		}
+		if err := tx.Where("sia_app_account_id = ?", appAccount.ID).Delete(&siaDB.SiaSlab{}).Error; err != nil {
+			tx.AddError(err)
+			return tx
+		}
+		if err := tx.Where("id = ? AND sia_account_id = ?", appAccount.ID, appAccount.SiaAccountID).
+			Delete(&siaDB.SiaAppAccount{}).Error; err != nil {
+			tx.AddError(err)
+			return tx
+		}
+
+		// With this app's rows gone, anything still live belongs to another app
+		// of the same Sia account and must keep its pin.
+		// Both ID lists are chunked to stay under the SQL bind limit.
+		trackedSlabs := make(map[string]bool)
+		for begin := 0; begin < len(slabIDs); begin += objectLookupChunk {
+			stop := begin + objectLookupChunk
+			if stop > len(slabIDs) {
+				stop = len(slabIDs)
+			}
+
+			var liveSlabIDs []string
+			if err := tx.WithContext(ctx).Model(&siaDB.SiaSlab{}).
+				Joins("JOIN sia_app_accounts ON sia_app_accounts.id = sia_slabs.sia_app_account_id").
+				Where("sia_app_accounts.sia_account_id = ? AND sia_app_accounts.deleted_at IS NULL", appAccount.SiaAccountID).
+				Where("sia_slabs.slab_id IN ?", slabIDs[begin:stop]).
+				Distinct().
+				Pluck("sia_slabs.slab_id", &liveSlabIDs).Error; err != nil {
+				tx.AddError(err)
+				return tx
+			}
+			for _, liveSlabID := range liveSlabIDs {
+				trackedSlabs[liveSlabID] = true
+			}
+		}
+
+		for _, slabID := range slabIDs {
+			if !trackedSlabs[slabID] {
+				releaseSlabs = append(releaseSlabs, slabID)
+			}
+		}
+
+		trackedObjects := make(map[string]bool)
+		for begin := 0; begin < len(objectIDs); begin += objectLookupChunk {
+			stop := begin + objectLookupChunk
+			if stop > len(objectIDs) {
+				stop = len(objectIDs)
+			}
+
+			var liveObjectIDs []string
+			if err := tx.WithContext(ctx).Model(&siaDB.SiaObject{}).
+				Joins("JOIN sia_app_accounts ON sia_app_accounts.id = sia_objects.sia_app_account_id").
+				Where("sia_app_accounts.sia_account_id = ? AND sia_app_accounts.deleted_at IS NULL", appAccount.SiaAccountID).
+				Where("sia_objects.object_id IN ?", objectIDs[begin:stop]).
+				Distinct().
+				Pluck("sia_objects.object_id", &liveObjectIDs).Error; err != nil {
+				tx.AddError(err)
+				return tx
+			}
+			for _, liveObjectID := range liveObjectIDs {
+				trackedObjects[liveObjectID] = true
+			}
+		}
+
+		for _, objectID := range objectIDs {
+			if !trackedObjects[objectID] {
+				releaseObjects = append(releaseObjects, objectID)
+			}
+		}
+
+		return tx
 	})
+	if err != nil {
+		return fmt.Errorf("failed to delete app account records: %w", err)
+	}
+
+	for _, slabID := range releaseSlabs {
+		storageHash, err := internal.NewSiaHash(slabID)
+		if err != nil {
+			s.Logger().Error("invalid slab ID hash", zap.String("slabID", slabID), zap.Error(err))
+			continue
+		}
+		s.releaseUserPinAndUpload(ctx, account.UserID, storageHash, slabID)
+	}
+
+	// The app's object pins are virtual per-user rows created by the object
+	// handler; drop them too, otherwise the user keeps ghost pins and uploads.
+	for _, objectID := range releaseObjects {
+		storageHash, err := internal.NewSiaHash(objectID)
+		if err != nil {
+			s.Logger().Error("invalid object ID hash", zap.String("objectID", objectID), zap.Error(err))
+			continue
+		}
+		s.releaseUserPinAndUpload(ctx, account.UserID, storageHash, objectID)
+	}
+
+	return nil
+}
+
+// releaseUserPinAndUpload deletes the user's pin for ref and emits the unpinned
+// event, then deletes the upload once no pin of any user still references it.
+func (s *SiaService) releaseUserPinAndUpload(ctx context.Context, userID uint, storageHash core.StorageHash, ref string) {
+	pinSvc := core.GetService[core.PinService](s.Context(), core.PIN_SERVICE)
+	uploadSvc := core.GetService[core.UploadService](s.Context(), core.UPLOAD_SERVICE)
+
+	pins, err := pinSvc.GetAllPinsByHash(ctx, storageHash)
+	if err != nil {
+		s.Logger().Error("failed to get pins by hash", zap.String("ref", ref), zap.Error(err))
+		return
+	}
+
+	remaining := 0
+	for _, pin := range pins {
+		if pin.UserID != userID {
+			remaining++
+			continue
+		}
+		if err := pinSvc.DeletePin(ctx, pin.ID); err != nil {
+			// The pin may still exist, so its upload must stay too.
+			remaining++
+			s.Logger().Error("failed to delete pin", zap.Uint("pinID", pin.ID), zap.Error(err))
+			continue
+		}
+		// Virtual object pins carry a zero-byte upload, so emitting for them
+		// records a no-op storage change. Skip them like the API path does.
+		upload, err := uploadSvc.GetUploadByID(ctx, pin.UploadID)
+		if err == nil && upload != nil && upload.Size == 0 {
+			continue
+		}
+		quota.EmitStorageObjectUnpinned(ctx, s.Context(), pin, "")
+	}
+
+	if remaining > 0 {
+		return
+	}
+
+	if err := uploadSvc.DeleteUpload(ctx, storageHash); err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		s.Logger().Error("failed to delete upload", zap.String("ref", ref), zap.Error(err))
+	}
 }
 
 func (s *SiaService) RegisterAccount(ctx context.Context, userID uint) (*siaDB.SiaAccount, error) {
