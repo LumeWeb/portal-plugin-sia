@@ -769,6 +769,10 @@ func (s *SiaService) RetireSlab(ctx context.Context, userID uint, siaAppAccountI
 
 	var stillTracked bool
 	err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+		// The retry wrapper may run this closure again; a failed attempt must
+		// not carry its answer into the next one.
+		stillTracked = false
+
 		if err := tx.WithContext(ctx).
 			Where("sia_app_account_id = ? AND slab_id = ?", siaAppAccountID, slabID).
 			Delete(&siaDB.SiaSlab{}).Error; err != nil {
@@ -808,6 +812,10 @@ func (s *SiaService) RetireSlabIfUnreferenced(ctx context.Context, userID uint, 
 	// including the slab row being gone already.
 	stillTracked := true
 	err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+		// Every attempt starts from the safe answer, so a failed attempt cannot
+		// hand a stale "untracked" to the one that commits.
+		stillTracked = true
+
 		res := tx.WithContext(ctx).
 			Where("sia_app_account_id = ? AND slab_id = ?", siaAppAccountID, slabID).
 			Where(slabHasNoObjectRefs).
