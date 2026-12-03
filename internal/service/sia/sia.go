@@ -769,24 +769,19 @@ func (s *SiaService) RetireSlab(ctx context.Context, userID uint, siaAppAccountI
 
 	var stillTracked bool
 	err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
-		if err := tx.Where("sia_app_account_id = ? AND slab_id = ?", siaAppAccountID, slabID).
+		if err := tx.WithContext(ctx).
+			Where("sia_app_account_id = ? AND slab_id = ?", siaAppAccountID, slabID).
 			Delete(&siaDB.SiaSlab{}).Error; err != nil {
 			tx.AddError(err)
 			return tx
 		}
 
-		var count int64
-		if err := tx.WithContext(ctx).Model(&siaDB.SiaSlab{}).
-			Joins("JOIN sia_app_accounts ON sia_app_accounts.id = sia_slabs.sia_app_account_id").
-			Joins("JOIN sia_accounts ON sia_accounts.id = sia_app_accounts.sia_account_id").
-			Where("sia_accounts.user_id = ?", userID).
-			Where("sia_app_accounts.deleted_at IS NULL").
-			Where("sia_slabs.slab_id = ?", slabID).
-			Count(&count).Error; err != nil {
+		tracked, err := slabTrackedByOtherApps(ctx, tx, userID, slabID)
+		if err != nil {
 			tx.AddError(err)
 			return tx
 		}
-		stillTracked = count > 0
+		stillTracked = tracked
 		return tx
 	})
 	if err != nil {
@@ -794,6 +789,69 @@ func (s *SiaService) RetireSlab(ctx context.Context, userID uint, siaAppAccountI
 	}
 
 	return stillTracked, nil
+}
+
+// RetireSlabIfUnreferenced soft deletes this app account's slab row only while
+// no live object edge of that account still references it, and reports whether
+// any other app account of the user still tracks the slab.
+//
+// Unlike RetireSlab, the reference check runs inside the delete statement. A
+// caller that decided the slab was unreferenced in an earlier read could
+// otherwise retire a slab that a concurrent object registration brought back
+// between that read and this delete, and release a pin the new object uses. A
+// slab that is still referenced counts as tracked, so the caller keeps the pin.
+func (s *SiaService) RetireSlabIfUnreferenced(ctx context.Context, userID uint, siaAppAccountID uint, slabID string) (bool, error) {
+	ctx, span := core.TraceMethod(ctx, "SiaService.RetireSlabIfUnreferenced")
+	defer span.End()
+
+	// Keeping the pin is the safe answer whenever the outcome is uncertain,
+	// including the slab row being gone already.
+	stillTracked := true
+	err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+		res := tx.WithContext(ctx).
+			Where("sia_app_account_id = ? AND slab_id = ?", siaAppAccountID, slabID).
+			Where(slabHasNoObjectRefs).
+			Delete(&siaDB.SiaSlab{})
+		if res.Error != nil {
+			tx.AddError(res.Error)
+			return tx
+		}
+		if res.RowsAffected == 0 {
+			// Still referenced by this account's objects, or already retired.
+			return tx
+		}
+
+		tracked, err := slabTrackedByOtherApps(ctx, tx, userID, slabID)
+		if err != nil {
+			tx.AddError(err)
+			return tx
+		}
+		stillTracked = tracked
+		return tx
+	})
+	if err != nil {
+		return false, fmt.Errorf("failed to retire slab: %w", err)
+	}
+
+	return stillTracked, nil
+}
+
+// slabTrackedByOtherApps reports whether any other live app account of the same
+// user still has a live slab row for slabID. It must run after the caller's own
+// row is gone, otherwise it would count itself.
+func slabTrackedByOtherApps(ctx context.Context, tx *gorm.DB, userID uint, slabID string) (bool, error) {
+	var count int64
+	err := tx.WithContext(ctx).Model(&siaDB.SiaSlab{}).
+		Joins("JOIN sia_app_accounts ON sia_app_accounts.id = sia_slabs.sia_app_account_id").
+		Joins("JOIN sia_accounts ON sia_accounts.id = sia_app_accounts.sia_account_id").
+		Where("sia_accounts.user_id = ?", userID).
+		Where("sia_app_accounts.deleted_at IS NULL").
+		Where("sia_slabs.slab_id = ?", slabID).
+		Count(&count).Error
+	if err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 func (s *SiaService) DeleteSlabsByAppAccount(ctx context.Context, siaAppAccountID uint) error {
@@ -900,11 +958,11 @@ func (s *SiaService) DeleteObjectAndReleaseSlabs(ctx context.Context, userID, si
 
 		// Drop the object the same way DeleteObject does, then decide which of
 		// its slabs nothing else of this app key references any more.
-		if err := tx.Where("sia_object_id = ?", siaObject.ID).Delete(&siaDB.SiaObjectSlab{}).Error; err != nil {
+		if err := tx.WithContext(ctx).Where("sia_object_id = ?", siaObject.ID).Delete(&siaDB.SiaObjectSlab{}).Error; err != nil {
 			tx.AddError(err)
 			return tx
 		}
-		if err := tx.Delete(&siaObject).Error; err != nil {
+		if err := tx.WithContext(ctx).Delete(&siaObject).Error; err != nil {
 			tx.AddError(err)
 			return tx
 		}
@@ -956,7 +1014,7 @@ func (s *SiaService) DeleteObjectAndReleaseSlabs(ctx context.Context, userID, si
 		// Retire the app key's slab row and learn whether the user's other
 		// apps still track it. indexd unpins per app key, the Portal pin
 		// belongs to the user, so only untracked slabs lose their pin.
-		stillTracked, err := s.RetireSlab(ctx, userID, siaAppAccountID, slabID)
+		stillTracked, err := s.RetireSlabIfUnreferenced(ctx, userID, siaAppAccountID, slabID)
 		if err != nil {
 			// Keep the pin when the refcount is unknown: releasing usage while
 			// the data may still be stored under-reports the user.
