@@ -1,6 +1,8 @@
 package sia
 
 import (
+	"bytes"
+	"errors"
 	"testing"
 	"time"
 
@@ -8,11 +10,14 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	pluginCore "go.lumeweb.com/portal-plugin-sia/core"
+	"go.lumeweb.com/portal-plugin-sia/internal"
 	siaDB "go.lumeweb.com/portal-plugin-sia/internal/db"
+
 	"go.lumeweb.com/portal/core"
 	coreTesting "go.lumeweb.com/portal/core/testing"
 	coreMocks "go.lumeweb.com/portal/core/testing/mocks"
 	"go.lumeweb.com/portal/db/models"
+	"go.lumeweb.com/portal/event"
 	"go.sia.tech/core/types"
 	"gorm.io/gorm"
 )
@@ -620,5 +625,236 @@ func TestPruneSlabs_SharedSlabKeepsPinsForOtherAccount(t *testing.T) {
 
 		mockPinSvc.AssertNotCalled(tb, "GetAllPinsByHash", mock.Anything, mock.Anything)
 		mockUploadSvc.AssertNotCalled(tb, "DeleteUpload", mock.Anything, mock.Anything)
+	}, TestOptions)
+}
+
+// hashMatcher matches a pin/upload lookup for exactly the given hash.
+func hashMatcher(want core.StorageHash) any {
+	return mock.MatchedBy(func(h core.StorageHash) bool {
+		return h != nil && bytes.Equal(h.Multihash(), want.Multihash())
+	})
+}
+
+// objectDeleteFixture registers a user, an app account and one object.
+type objectDeleteFixture struct {
+	svc     *SiaService
+	account *siaDB.SiaAccount
+	app     *siaDB.SiaAppAccount
+	pinSvc  *coreMocks.MockPinService
+	upload  *coreMocks.MockUploadService
+}
+
+func newObjectDeleteFixture(tb coreTesting.TB, ctx coreTesting.TestContext, userID uint) *objectDeleteFixture {
+	tb.Helper()
+	svc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE).(*SiaService)
+
+	account, err := svc.RegisterAccount(ctx, userID)
+	require.NoError(tb, err)
+
+	app, err := svc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
+	require.NoError(tb, err)
+
+	return &objectDeleteFixture{
+		svc:     svc,
+		account: account,
+		app:     app,
+		pinSvc:  core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE),
+		upload:  core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE),
+	}
+}
+
+// expectRelease installs the pin and upload expectations for releasing one
+// slab's storage: one user pin, unpin event, and the upload delete.
+func (f *objectDeleteFixture) expectRelease(tb coreTesting.TB, slabID string, pinID uint, size uint64) {
+	tb.Helper()
+	storageHash, err := internal.NewSiaHash(slabID)
+	require.NoError(tb, err)
+
+	f.pinSvc.EXPECT().GetAllPinsByHash(mock.Anything, hashMatcher(storageHash)).Return([]*models.Pin{
+		{Model: gorm.Model{ID: pinID}, UserID: f.account.UserID, UploadID: pinID},
+	}, nil).Once()
+	f.pinSvc.EXPECT().DeletePin(mock.Anything, pinID).Return(nil).Once()
+	f.upload.EXPECT().GetUploadByID(mock.Anything, pinID).Return(&models.Upload{
+		Model: gorm.Model{ID: pinID}, UserID: f.account.UserID, Size: size,
+	}, nil).Once()
+	f.upload.EXPECT().DeleteUpload(mock.Anything, hashMatcher(storageHash)).Return(nil).Once()
+}
+
+// TestDeleteObjectAndReleaseSlabs_ReleasesLastRefSlabs: indexd unpins every
+// slab the deleted object was the last reference to, so the mirror and the
+// user's pins must follow instead of waiting for a prune.
+func TestDeleteObjectAndReleaseSlabs_ReleasesLastRefSlabs(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		f := newObjectDeleteFixture(tb, ctx, 1)
+
+		slab1, slab2 := generateSlabID(), generateSlabID()
+		objectID := generateSlabID()
+		require.NoError(tb, f.svc.RegisterSlab(ctx, f.app.ID, slab1))
+		require.NoError(tb, f.svc.RegisterSlab(ctx, f.app.ID, slab2))
+		require.NoError(tb, f.svc.RegisterObject(ctx, f.app.ID, objectID, []string{slab1, slab2}))
+
+		f.expectRelease(tb, slab1, 31, 4096)
+		f.expectRelease(tb, slab2, 32, 8192)
+
+		var unpinned int
+		core.Listen(ctx, event.EVENT_STORAGE_OBJECT_UNPINNED, func(e *core.CoreEvent[event.StorageObjectUnpinnedEvent]) error {
+			unpinned++
+			return nil
+		})
+
+		require.NoError(tb, f.svc.DeleteObjectAndReleaseSlabs(ctx, f.account.UserID, f.app.ID, objectID))
+
+		f.pinSvc.AssertExpectations(tb)
+		f.upload.AssertExpectations(tb)
+		assert.Equal(tb, 2, unpinned, "both slab pins must release their storage usage")
+
+		assert.Zero(tb, countLiveRows(tb, ctx, &siaDB.SiaSlab{}, "sia_app_account_id = ?", f.app.ID))
+		assert.Zero(tb, countLiveRows(tb, ctx, &siaDB.SiaObject{}, "sia_app_account_id = ?", f.app.ID))
+		assert.Zero(tb, countLiveRows(tb, ctx, &siaDB.SiaObjectSlab{}, "1 = 1"))
+	}, TestOptions)
+}
+
+// TestDeleteObjectAndReleaseSlabs_KeepsSlabReferencedByAnotherObject: indexd
+// keeps a slab pinned while another object of the same account still
+// references it, so that slab must keep its row and pin.
+func TestDeleteObjectAndReleaseSlabs_KeepsSlabReferencedByAnotherObject(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		f := newObjectDeleteFixture(tb, ctx, 1)
+
+		shared, only := generateSlabID(), generateSlabID()
+		objectID, otherObject := generateSlabID(), generateSlabID()
+		for _, slabID := range []string{shared, only} {
+			require.NoError(tb, f.svc.RegisterSlab(ctx, f.app.ID, slabID))
+		}
+		require.NoError(tb, f.svc.RegisterObject(ctx, f.app.ID, objectID, []string{shared, only}))
+		require.NoError(tb, f.svc.RegisterObject(ctx, f.app.ID, otherObject, []string{shared}))
+
+		f.expectRelease(tb, only, 41, 4096)
+
+		sharedHash, err := internal.NewSiaHash(shared)
+		require.NoError(tb, err)
+
+		require.NoError(tb, f.svc.DeleteObjectAndReleaseSlabs(ctx, f.account.UserID, f.app.ID, objectID))
+
+		f.pinSvc.AssertNotCalled(tb, "GetAllPinsByHash", mock.Anything, hashMatcher(sharedHash))
+		f.pinSvc.AssertExpectations(tb)
+		f.upload.AssertExpectations(tb)
+
+		assert.Equal(tb, int64(1), countLiveRows(tb, ctx, &siaDB.SiaSlab{}, "sia_app_account_id = ? AND slab_id = ?", f.app.ID, shared))
+		assert.Zero(tb, countLiveRows(tb, ctx, &siaDB.SiaSlab{}, "sia_app_account_id = ? AND slab_id = ?", f.app.ID, only))
+	}, TestOptions)
+}
+
+// TestDeleteObjectAndReleaseSlabs_KeepsPinTrackedByOtherApp: an indexd pin
+// belongs to an app key while a Portal pin belongs to the user, so another app
+// of the same user tracking the slab keeps the user's pin and quota alive.
+func TestDeleteObjectAndReleaseSlabs_KeepsPinTrackedByOtherApp(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		f := newObjectDeleteFixture(tb, ctx, 1)
+
+		otherApp, err := f.svc.RegisterAppAccount(ctx, f.account.ID, generateTestPublicKey())
+		require.NoError(tb, err)
+
+		slabID := generateSlabID()
+		objectID := generateSlabID()
+		require.NoError(tb, f.svc.RegisterSlab(ctx, f.app.ID, slabID))
+		require.NoError(tb, f.svc.RegisterSlab(ctx, otherApp.ID, slabID))
+		require.NoError(tb, f.svc.RegisterObject(ctx, f.app.ID, objectID, []string{slabID}))
+
+		slabHash, err := internal.NewSiaHash(slabID)
+		require.NoError(tb, err)
+
+		require.NoError(tb, f.svc.DeleteObjectAndReleaseSlabs(ctx, f.account.UserID, f.app.ID, objectID))
+
+		f.pinSvc.AssertNotCalled(tb, "GetAllPinsByHash", mock.Anything, hashMatcher(slabHash))
+
+		// This app's slab row is gone; the other app's row keeps tracking it.
+		assert.Zero(tb, countLiveRows(tb, ctx, &siaDB.SiaSlab{}, "sia_app_account_id = ?", f.app.ID))
+		assert.Equal(tb, int64(1), countLiveRows(tb, ctx, &siaDB.SiaSlab{}, "sia_app_account_id = ?", otherApp.ID))
+	}, TestOptions)
+}
+
+// TestDeleteObjectAndReleaseSlabs_RePinAfterDelete: our mirror revives deleted
+// rows, so deleting, re-pinning and deleting again must release twice instead
+// of tripping over the tombstones.
+func TestDeleteObjectAndReleaseSlabs_RePinAfterDelete(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		f := newObjectDeleteFixture(tb, ctx, 1)
+
+		slabID := generateSlabID()
+		objectID := generateSlabID()
+		require.NoError(tb, f.svc.RegisterSlab(ctx, f.app.ID, slabID))
+		require.NoError(tb, f.svc.RegisterObject(ctx, f.app.ID, objectID, []string{slabID}))
+
+		f.expectRelease(tb, slabID, 51, 4096)
+		require.NoError(tb, f.svc.DeleteObjectAndReleaseSlabs(ctx, f.account.UserID, f.app.ID, objectID))
+
+		require.NoError(tb, f.svc.RegisterObject(ctx, f.app.ID, objectID, []string{slabID}))
+
+		// The revived object must reference the revived slab: deleting it again
+		// has to find the edge, not just the object row.
+		assert.Equal(tb, int64(1), countLiveRows(tb, ctx, &siaDB.SiaSlab{}, "sia_app_account_id = ? AND slab_id = ?", f.app.ID, slabID))
+		assert.Equal(tb, int64(1), countLiveRows(tb, ctx, &siaDB.SiaObjectSlab{}, "1 = 1"))
+
+		f.expectRelease(tb, slabID, 52, 4096)
+		require.NoError(tb, f.svc.DeleteObjectAndReleaseSlabs(ctx, f.account.UserID, f.app.ID, objectID))
+
+		f.pinSvc.AssertExpectations(tb)
+		f.upload.AssertExpectations(tb)
+		assert.Zero(tb, countLiveRows(tb, ctx, &siaDB.SiaSlab{}, "sia_app_account_id = ?", f.app.ID))
+	}, TestOptions)
+}
+
+// TestDeleteObjectAndReleaseSlabs_MissingObjectRow: indexd unpinned slabs for
+// an object our mirror never saw. Guessing which slabs to retire could free
+// data another object still references, so do nothing and stay quiet about it.
+func TestDeleteObjectAndReleaseSlabs_MissingObjectRow(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		f := newObjectDeleteFixture(tb, ctx, 1)
+
+		slabID := generateSlabID()
+		require.NoError(tb, f.svc.RegisterSlab(ctx, f.app.ID, slabID))
+
+		slabHash, err := internal.NewSiaHash(slabID)
+		require.NoError(tb, err)
+
+		require.NoError(tb, f.svc.DeleteObjectAndReleaseSlabs(ctx, f.account.UserID, f.app.ID, generateSlabID()))
+
+		f.pinSvc.AssertNotCalled(tb, "GetAllPinsByHash", mock.Anything, hashMatcher(slabHash))
+		assert.Equal(tb, int64(1), countLiveRows(tb, ctx, &siaDB.SiaSlab{}, "sia_app_account_id = ?", f.app.ID))
+
+		// Repeating the delete is a no-op, not an error.
+		require.NoError(tb, f.svc.DeleteObjectAndReleaseSlabs(ctx, f.account.UserID, f.app.ID, generateSlabID()))
+	}, TestOptions)
+}
+
+// TestDeleteObjectAndReleaseSlabs_KeepsPinWhenRetireFails: if the slab cannot
+// be retired the refcount is unknown, and unknown must not free usage.
+func TestDeleteObjectAndReleaseSlabs_KeepsPinWhenRetireFails(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		f := newObjectDeleteFixture(tb, ctx, 1)
+
+		slabID := generateSlabID()
+		objectID := generateSlabID()
+		require.NoError(tb, f.svc.RegisterSlab(ctx, f.app.ID, slabID))
+		require.NoError(tb, f.svc.RegisterObject(ctx, f.app.ID, objectID, []string{slabID}))
+
+		slabHash, err := internal.NewSiaHash(slabID)
+		require.NoError(tb, err)
+
+		// RetireSlab is not on an interface, so fail its write at the driver
+		// level: giving up on the slab is the behaviour under test.
+		callback := ctx.DB().Callback().Update()
+		require.NoError(tb, callback.Before("gorm:update").Register("test_fail_slab_update", func(tx *gorm.DB) {
+			if tx.Statement.Table == "sia_slabs" {
+				tx.AddError(errors.New("injected slab write failure"))
+			}
+		}))
+		tb.Cleanup(func() { _ = callback.Remove("test_fail_slab_update") })
+
+		require.NoError(tb, f.svc.DeleteObjectAndReleaseSlabs(ctx, f.account.UserID, f.app.ID, objectID))
+
+		f.pinSvc.AssertNotCalled(tb, "GetAllPinsByHash", mock.Anything, hashMatcher(slabHash))
+		assert.Equal(tb, int64(1), countLiveRows(tb, ctx, &siaDB.SiaSlab{}, "sia_app_account_id = ? AND slab_id = ?", f.app.ID, slabID))
 	}, TestOptions)
 }

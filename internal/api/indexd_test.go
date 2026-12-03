@@ -415,15 +415,50 @@ func TestUnpinObject_Success(t *testing.T) {
 	}, TestOptions)
 }
 
+// TestUnpinObject_ReleasesObjectSlabs: indexd's object delete unpins the slabs
+// the object was the last reference to, so the handler must hand the resolved
+// app account to the service instead of only dropping the mirror row.
+func TestUnpinObject_ReleasesObjectSlabs(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		helper := newMockHelper(t, ctx)
+		sk, userID := helper.setupSignedAccount()
+
+		mockSiaService := core.GetService[*siaMocks.MockSiaService](ctx, pluginCore.SIA_SERVICE)
+
+		objReq := newTestPinObjectRequest(t, sk)
+		objKey := formatObjectID(objReq)
+
+		var appAccountID uint
+		mockSiaService.EXPECT().
+			DeleteObjectAndReleaseSlabs(mock.Anything, userID, mock.AnythingOfType("uint"), objKey).
+			Run(func(_ context.Context, _ uint, gotAppAccountID uint, _ string) {
+				appAccountID = gotAppAccountID
+			}).
+			Return(nil).Once()
+
+		resp := helper.makeSignedRequest(http.MethodDelete, fmt.Sprintf("/objects/%s", objKey), sk, nil)
+
+		assert.Equal(t, http.StatusNoContent, resp.Code)
+		assert.Equal(t, uint(1), appAccountID, "the resolved app account must reach the service")
+		mockSiaService.AssertExpectations(tb)
+	}, TestOptions)
+}
+
 func TestUnpinObject_NotFound(t *testing.T) {
 	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		helper := newMockHelper(t, ctx)
 		sk, _ := helper.setupSignedAccount()
 
+		mockSiaService := core.GetService[*siaMocks.MockSiaService](ctx, pluginCore.SIA_SERVICE)
+		mockSiaService.EXPECT().
+			DeleteObjectAndReleaseSlabs(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Return(nil).Maybe()
+
 		objKey := nonexistentObjKey
 		resp := helper.makeSignedRequest(http.MethodDelete, fmt.Sprintf("/objects/%s", objKey), sk, nil)
 
 		assert.Equal(t, http.StatusNotFound, resp.Code)
+		mockSiaService.AssertNotCalled(tb, "DeleteObjectAndReleaseSlabs", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	}, TestOptions)
 }
 
