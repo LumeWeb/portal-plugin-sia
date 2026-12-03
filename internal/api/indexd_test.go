@@ -452,6 +452,59 @@ func TestUnpinObject_ReleasesObjectSlabs(t *testing.T) {
 	}, TestOptions)
 }
 
+// TestUnpinObject_KeepsUploadPinnedByOtherUser: portal dedupes uploads on hash
+// and protocol across users, so the upload row behind this pin may also serve
+// another user's pin. Dropping it would strand that pin - its upload lookup
+// would fail and its quota would never be released.
+func TestUnpinObject_KeepsUploadPinnedByOtherUser(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		helper := newMockHelper(t, ctx)
+
+		// Built inline: the shared helper's loose stubs would shadow the exact
+		// expectations this test needs.
+		sk := types.GeneratePrivateKey()
+		pk := sk.PublicKey()
+
+		mockSiaService := core.GetService[*siaMocks.MockSiaService](ctx, pluginCore.SIA_SERVICE)
+		mockSiaService.EXPECT().GetAppAccountByKey(mock.Anything, pk).Return(&db.SiaAppAccount{
+			Model:        gorm.Model{ID: 1},
+			SiaAccountID: 1,
+			AccountKey:   db.DBAccountKeyFromPublicKey(pk),
+		}, nil).Maybe()
+		mockSiaService.EXPECT().GetAccountByID(mock.Anything, uint(1)).Return(
+			createMockSiaAccount(TestUserID, TestAccountKey, TestConnectKey, TestQuotaKey), nil).Maybe()
+		mockSiaService.EXPECT().DeleteObjectAndReleaseSlabs(mock.Anything, TestUserID, mock.Anything, mock.Anything).Return(nil).Maybe()
+		helper.SetupQuotaServiceMocks(TestUserID)
+
+		objReq := newTestPinObjectRequest(t, sk)
+		objKey := formatObjectID(objReq)
+
+		mockPinSvc := core.GetService[*coreMocks.MockPinService](ctx, core.PIN_SERVICE)
+		mockUploadSvc := core.GetService[*coreMocks.MockUploadService](ctx, core.UPLOAD_SERVICE)
+
+		mockPinSvc.EXPECT().GetPinByHash(mock.Anything, mock.Anything, TestUserID).Return(&models.Pin{
+			Model: gorm.Model{ID: 5}, UserID: TestUserID, UploadID: 9,
+		}, nil).Once()
+		mockUploadSvc.EXPECT().GetUploadByID(mock.Anything, uint(9)).Return(&models.Upload{
+			Model: gorm.Model{ID: 9}, UserID: TestUserID, Size: 4096,
+		}, nil).Once()
+		mockPinSvc.EXPECT().DeletePin(mock.Anything, uint(5)).Return(nil).Once()
+
+		// Another user still pins the same content, so the upload row stays.
+		mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, mock.Anything).Return([]*models.Pin{
+			{Model: gorm.Model{ID: 5}, UserID: TestUserID, UploadID: 9},
+			{Model: gorm.Model{ID: 6}, UserID: 2, UploadID: 9},
+		}, nil).Once()
+		mockUploadSvc.EXPECT().DeleteUpload(mock.Anything, mock.Anything).Return(nil).Maybe()
+
+		resp := helper.makeSignedRequest(http.MethodDelete, fmt.Sprintf("/objects/%s", objKey), sk, nil)
+
+		assert.Equal(t, http.StatusNoContent, resp.Code)
+		mockPinSvc.AssertExpectations(tb)
+		mockUploadSvc.AssertNotCalled(tb, "DeleteUpload", mock.Anything, mock.Anything)
+	}, TestOptions)
+}
+
 func TestUnpinObject_NotFound(t *testing.T) {
 	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		helper := newMockHelper(t, ctx)
