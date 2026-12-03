@@ -513,9 +513,10 @@ func (a *API) unpinObjectHandler(c echo.Context) error {
 			return
 		}
 
-		// Delete object record before pin/upload cleanup
+		// indexd unpinned the slabs this object was the last reference to as
+		// part of the delete, so the mirror and the user's pins must follow.
 		if appAccountID, ok := getSiaAppAccountID(c); ok {
-			if err := a.siaSvc.DeleteObject(ctx2, appAccountID, objID.String()); err != nil {
+			if err := a.siaSvc.DeleteObjectAndReleaseSlabs(ctx2, userID, appAccountID, objID.String()); err != nil {
 				a.Logger().Error("failed to delete object record",
 					zap.String("objectID", objID.String()),
 					zap.Error(err))

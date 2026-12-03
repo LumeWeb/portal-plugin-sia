@@ -855,6 +855,132 @@ func (s *SiaService) RegisterObject(ctx context.Context, siaAppAccountID uint, o
 	})
 }
 
+// DeleteObjectAndReleaseSlabs deletes an object's local mirror rows and retires
+// the slabs it was the last reference to for this app account, releasing the
+// user's pins for slabs no other app account of the same user still tracks.
+// It mirrors indexd's DELETE /objects/:key, which deletes the object's slab
+// edges and unpins every slab they were the last reference to.
+func (s *SiaService) DeleteObjectAndReleaseSlabs(ctx context.Context, userID, siaAppAccountID uint, objectID string) error {
+	ctx, span := core.TraceMethod(ctx, "SiaService.DeleteObjectAndReleaseSlabs")
+	defer span.End()
+
+	var candidates []string
+	var missing bool
+
+	err := db.RetryableComponentTransaction(s, ctx, func(tx *gorm.DB) *gorm.DB {
+		// The retry wrapper may run this closure again; a failed attempt must
+		// not carry candidates over into the next one.
+		candidates, missing = nil, false
+
+		var siaObject siaDB.SiaObject
+		err := tx.WithContext(ctx).
+			Where("sia_app_account_id = ? AND object_id = ? AND deleted_at IS NULL", siaAppAccountID, objectID).
+			First(&siaObject).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				missing = true
+				return tx
+			}
+			tx.AddError(err)
+			return tx
+		}
+
+		// The slabs this object referenced while it was live. Another object
+		// of the same app may share them; that is checked after the delete.
+		var slabIDs []string
+		if err := tx.WithContext(ctx).Model(&siaDB.SiaSlab{}).
+			Joins("JOIN sia_object_slabs ON sia_object_slabs.sia_slab_id = sia_slabs.id").
+			Where("sia_object_slabs.sia_object_id = ? AND sia_object_slabs.deleted_at IS NULL", siaObject.ID).
+			Where("sia_slabs.deleted_at IS NULL").
+			Distinct().
+			Pluck("sia_slabs.slab_id", &slabIDs).Error; err != nil {
+			tx.AddError(err)
+			return tx
+		}
+
+		// Drop the object the same way DeleteObject does, then decide which of
+		// its slabs nothing else of this app key references any more.
+		if err := tx.Where("sia_object_id = ?", siaObject.ID).Delete(&siaDB.SiaObjectSlab{}).Error; err != nil {
+			tx.AddError(err)
+			return tx
+		}
+		if err := tx.Delete(&siaObject).Error; err != nil {
+			tx.AddError(err)
+			return tx
+		}
+
+		if len(slabIDs) == 0 {
+			return tx
+		}
+
+		var stillReferenced []string
+		if err := tx.WithContext(ctx).Model(&siaDB.SiaSlab{}).
+			Joins("JOIN sia_object_slabs ON sia_object_slabs.sia_slab_id = sia_slabs.id").
+			Where("sia_slabs.sia_app_account_id = ?", siaAppAccountID).
+			Where("sia_slabs.slab_id IN ?", slabIDs).
+			Where("sia_slabs.deleted_at IS NULL").
+			Where("sia_object_slabs.deleted_at IS NULL").
+			Distinct().
+			Pluck("sia_slabs.slab_id", &stillReferenced).Error; err != nil {
+			tx.AddError(err)
+			return tx
+		}
+
+		referenced := make(map[string]bool, len(stillReferenced))
+		for _, slabID := range stillReferenced {
+			referenced[slabID] = true
+		}
+		for _, slabID := range slabIDs {
+			if !referenced[slabID] {
+				candidates = append(candidates, slabID)
+			}
+		}
+
+		return tx
+	})
+	if err != nil {
+		return fmt.Errorf("failed to delete object records: %w", err)
+	}
+
+	if missing {
+		// indexd already unpinned this object's slabs, but our mirror never saw
+		// the object, so there is no edge to tell us which slabs those were.
+		// Guessing could free data another object still references.
+		s.Logger().Warn("deleted object has no local mirror row; leaving slabs alone",
+			zap.String("objectID", objectID),
+			zap.Uint("appAccountID", siaAppAccountID))
+		return nil
+	}
+
+	for _, slabID := range candidates {
+		// Retire the app key's slab row and learn whether the user's other
+		// apps still track it. indexd unpins per app key, the Portal pin
+		// belongs to the user, so only untracked slabs lose their pin.
+		stillTracked, err := s.RetireSlab(ctx, userID, siaAppAccountID, slabID)
+		if err != nil {
+			// Keep the pin when the refcount is unknown: releasing usage while
+			// the data may still be stored under-reports the user.
+			s.Logger().Error("failed to retire slab after object delete; keeping pin",
+				zap.String("slabID", slabID),
+				zap.String("objectID", objectID),
+				zap.Uint("userID", userID), zap.Error(err))
+			continue
+		}
+		if stillTracked {
+			continue
+		}
+
+		storageHash, err := internal.NewSiaHash(slabID)
+		if err != nil {
+			s.Logger().Error("invalid slab ID hash", zap.String("slabID", slabID), zap.Error(err))
+			continue
+		}
+		s.releaseUserPinAndUpload(ctx, userID, storageHash, slabID)
+	}
+
+	return nil
+}
+
 // findOrRepairObject returns the app account's live object row for objectID,
 // reviving a soft-deleted row or creating one. RegisterObject runs after every
 // successful pin, so an object that was deleted and pinned again must come back

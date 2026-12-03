@@ -844,8 +844,8 @@ func TestDeleteObjectAndReleaseSlabs_KeepsPinWhenRetireFails(t *testing.T) {
 
 		// RetireSlab is not on an interface, so fail its write at the driver
 		// level: giving up on the slab is the behaviour under test.
-		callback := ctx.DB().Callback().Update()
-		require.NoError(tb, callback.Before("gorm:update").Register("test_fail_slab_update", func(tx *gorm.DB) {
+		callback := ctx.DB().Callback().Delete()
+		require.NoError(tb, callback.Before("gorm:delete").Register("test_fail_slab_update", func(tx *gorm.DB) {
 			if tx.Statement.Table == "sia_slabs" {
 				tx.AddError(errors.New("injected slab write failure"))
 			}

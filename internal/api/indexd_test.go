@@ -421,25 +421,33 @@ func TestUnpinObject_Success(t *testing.T) {
 func TestUnpinObject_ReleasesObjectSlabs(t *testing.T) {
 	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		helper := newMockHelper(t, ctx)
-		sk, userID := helper.setupSignedAccount()
+
+		// The signed-auth expectations are built here instead of through
+		// setupSignedAccount: its loose stub for this method would match first
+		// and hide the arguments under test.
+		sk := types.GeneratePrivateKey()
+		pk := sk.PublicKey()
 
 		mockSiaService := core.GetService[*siaMocks.MockSiaService](ctx, pluginCore.SIA_SERVICE)
+		mockSiaService.EXPECT().GetAppAccountByKey(mock.Anything, pk).Return(&db.SiaAppAccount{
+			Model:        gorm.Model{ID: 7},
+			SiaAccountID: 1,
+			AccountKey:   db.DBAccountKeyFromPublicKey(pk),
+		}, nil).Maybe()
+		mockSiaService.EXPECT().GetAccountByID(mock.Anything, uint(1)).Return(
+			createMockSiaAccount(TestUserID, TestAccountKey, TestConnectKey, TestQuotaKey), nil).Maybe()
+		helper.SetupQuotaServiceMocks(TestUserID)
+		helper.setupUploadServiceMocks()
+		helper.setupPinServiceMocks()
 
-		objReq := newTestPinObjectRequest(t, sk)
-		objKey := formatObjectID(objReq)
-
-		var appAccountID uint
+		objKey := formatObjectID(newTestPinObjectRequest(t, sk))
 		mockSiaService.EXPECT().
-			DeleteObjectAndReleaseSlabs(mock.Anything, userID, mock.AnythingOfType("uint"), objKey).
-			Run(func(_ context.Context, _ uint, gotAppAccountID uint, _ string) {
-				appAccountID = gotAppAccountID
-			}).
+			DeleteObjectAndReleaseSlabs(mock.Anything, TestUserID, uint(7), objKey).
 			Return(nil).Once()
 
 		resp := helper.makeSignedRequest(http.MethodDelete, fmt.Sprintf("/objects/%s", objKey), sk, nil)
 
 		assert.Equal(t, http.StatusNoContent, resp.Code)
-		assert.Equal(t, uint(1), appAccountID, "the resolved app account must reach the service")
 		mockSiaService.AssertExpectations(tb)
 	}, TestOptions)
 }
