@@ -225,6 +225,8 @@ func (m *mockHelper) setupPinServiceMocks() {
 		UploadID: 1,
 	}, nil).Maybe()
 	mockPinSvc.EXPECT().DeletePin(mock.Anything, mock.AnythingOfType("uint")).Return(nil).Maybe()
+	// After the caller's own pin is deleted, nothing else references the hash.
+	mockPinSvc.EXPECT().GetAllPinsByHash(mock.Anything, storageHashDefaultMatcher()).Return([]*models.Pin{}, nil).Maybe()
 	mockPinSvc.EXPECT().UploadPinnedByUser(mock.Anything, storageHashDefaultMatcher(), mock.AnythingOfType("uint")).Return(false, nil).Maybe()
 }
 

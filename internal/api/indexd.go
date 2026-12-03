@@ -567,9 +567,14 @@ func (a *API) deletePinAndUpload(ctx context.Context, hashStr string, userID uin
 		return echo.NewHTTPError(http.StatusInternalServerError, "failed to clean up records")
 	}
 
-	if err := a.uploadSvc.DeleteUpload(ctx, internal.StorageHashFromMultihash(upload.Hash)); err != nil {
-		a.Logger().Error("failed to delete upload", zap.Error(err))
-		return echo.NewHTTPError(http.StatusInternalServerError, "failed to clean up records")
+	// Uploads are deduped on hash and protocol for all users, so the row behind
+	// this pin may also serve another user's pin. Dropping it would strand that
+	// pin: its upload lookup would fail and its usage would never be released.
+	if !a.uploadPinnedByOthers(ctx, pin.ID, storageHash, hashStr) {
+		if err := a.uploadSvc.DeleteUpload(ctx, internal.StorageHashFromMultihash(upload.Hash)); err != nil {
+			a.Logger().Error("failed to delete upload", zap.Error(err))
+			return echo.NewHTTPError(http.StatusInternalServerError, "failed to clean up records")
+		}
 	}
 
 	// Skip storage event for virtual object pins (Size=0).
@@ -581,6 +586,26 @@ func (a *API) deletePinAndUpload(ctx context.Context, hashStr string, userID uin
 		a.Logger().Error("failed to enforce funding target", zap.Error(err))
 	}
 	return nil
+}
+
+// uploadPinnedByOthers reports whether a pin other than pinID still references
+// the hash. A lookup failure counts as pinned: keeping an unreferenced upload is
+// the safe side, while deleting a shared one cannot be undone.
+func (a *API) uploadPinnedByOthers(ctx context.Context, pinID uint, storageHash core.StorageHash, hashStr string) bool {
+	pins, err := a.pinSvc.GetAllPinsByHash(ctx, storageHash)
+	if err != nil {
+		a.Logger().Error("failed to list pins by hash",
+			zap.String("hash", hashStr),
+			zap.Error(err))
+		return true
+	}
+
+	for _, pin := range pins {
+		if pin.ID != pinID {
+			return true
+		}
+	}
+	return false
 }
 
 type responseRecorder struct {
