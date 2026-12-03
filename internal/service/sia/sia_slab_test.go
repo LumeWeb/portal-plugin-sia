@@ -225,6 +225,47 @@ func TestRetireSlab_IgnoresOtherUsers(t *testing.T) {
 	}, TestOptions)
 }
 
+// TestRetireSlabIfUnreferenced_KeepsReferencedSlab: the object delete picks its
+// candidates in an earlier read, so a slab that another object of the account
+// references must survive the retire instead of being freed underneath it.
+func TestRetireSlabIfUnreferenced_KeepsReferencedSlab(t *testing.T) {
+	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		// The guarded retire is internal to the service; the interface only
+		// exposes RetireSlab for the slab-unpin handler.
+		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE).(*SiaService)
+
+		account, err := siaSvc.RegisterAccount(ctx, 1)
+		require.NoError(tb, err)
+
+		appAccount, err := siaSvc.RegisterAppAccount(ctx, account.ID, generateTestPublicKey())
+		require.NoError(tb, err)
+
+		require.NoError(tb, siaSvc.RegisterSlab(ctx, appAccount.ID, "slab1"))
+		require.NoError(tb, siaSvc.RegisterObject(ctx, appAccount.ID, "obj1", []string{"slab1"}))
+
+		// obj1 still holds the edge, so the retire must leave the row alone and
+		// report the slab as tracked.
+		stillTracked, err := siaSvc.RetireSlabIfUnreferenced(ctx, 1, appAccount.ID, "slab1")
+		require.NoError(tb, err)
+		assert.True(tb, stillTracked)
+
+		slabs, err := siaSvc.ListSlabsByAppAccount(ctx, appAccount.ID)
+		require.NoError(tb, err)
+		assert.Len(tb, slabs, 1, "a referenced slab keeps its row")
+
+		// Once the object is gone the same call retires it for real.
+		require.NoError(tb, siaSvc.DeleteObject(ctx, appAccount.ID, "obj1"))
+
+		stillTracked, err = siaSvc.RetireSlabIfUnreferenced(ctx, 1, appAccount.ID, "slab1")
+		require.NoError(tb, err)
+		assert.False(tb, stillTracked)
+
+		slabs, err = siaSvc.ListSlabsByAppAccount(ctx, appAccount.ID)
+		require.NoError(tb, err)
+		assert.Empty(tb, slabs)
+	}, TestOptions)
+}
+
 func TestListSlabsByAppAccount_Empty(t *testing.T) {
 	coreTesting.RunTestCaseWithDB(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		siaSvc := core.GetService[pluginCore.SiaService](ctx, pluginCore.SIA_SERVICE)

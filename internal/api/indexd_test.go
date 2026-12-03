@@ -415,15 +415,58 @@ func TestUnpinObject_Success(t *testing.T) {
 	}, TestOptions)
 }
 
+// TestUnpinObject_ReleasesObjectSlabs: indexd's object delete unpins the slabs
+// the object was the last reference to, so the handler must hand the resolved
+// app account to the service instead of only dropping the mirror row.
+func TestUnpinObject_ReleasesObjectSlabs(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		helper := newMockHelper(t, ctx)
+
+		// The signed-auth expectations are built here instead of through
+		// setupSignedAccount: its loose stub for this method would match first
+		// and hide the arguments under test.
+		sk := types.GeneratePrivateKey()
+		pk := sk.PublicKey()
+
+		mockSiaService := core.GetService[*siaMocks.MockSiaService](ctx, pluginCore.SIA_SERVICE)
+		mockSiaService.EXPECT().GetAppAccountByKey(mock.Anything, pk).Return(&db.SiaAppAccount{
+			Model:        gorm.Model{ID: 7},
+			SiaAccountID: 1,
+			AccountKey:   db.DBAccountKeyFromPublicKey(pk),
+		}, nil).Maybe()
+		mockSiaService.EXPECT().GetAccountByID(mock.Anything, uint(1)).Return(
+			createMockSiaAccount(TestUserID, TestAccountKey, TestConnectKey, TestQuotaKey), nil).Maybe()
+		helper.SetupQuotaServiceMocks(TestUserID)
+		helper.setupUploadServiceMocks()
+		helper.setupPinServiceMocks()
+
+		objKey := formatObjectID(newTestPinObjectRequest(t, sk))
+		mockSiaService.EXPECT().
+			DeleteObjectAndReleaseSlabs(mock.Anything, TestUserID, uint(7), objKey).
+			Return(nil).Once()
+
+		resp := helper.makeSignedRequest(http.MethodDelete, fmt.Sprintf("/objects/%s", objKey), sk, nil)
+
+		assert.Equal(t, http.StatusNoContent, resp.Code)
+		mockSiaService.AssertExpectations(tb)
+	}, TestOptions)
+}
+
 func TestUnpinObject_NotFound(t *testing.T) {
 	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
 		helper := newMockHelper(t, ctx)
 		sk, _ := helper.setupSignedAccount()
 
+		mockSiaService := core.GetService[*siaMocks.MockSiaService](ctx, pluginCore.SIA_SERVICE)
+		mockSiaService.EXPECT().
+			DeleteObjectAndReleaseSlabs(mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+			Return(nil).Maybe()
+
 		objKey := nonexistentObjKey
 		resp := helper.makeSignedRequest(http.MethodDelete, fmt.Sprintf("/objects/%s", objKey), sk, nil)
 
 		assert.Equal(t, http.StatusNotFound, resp.Code)
+		mockSiaService.AssertNotCalled(tb, "DeleteObjectAndReleaseSlabs", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	}, TestOptions)
 }
 

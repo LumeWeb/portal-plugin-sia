@@ -40,6 +40,7 @@ type SiaService interface {
 	// Object and slab pruning methods
 	RegisterObject(ctx context.Context, siaAppAccountID uint, objectID string, slabIDs []string) error
 	DeleteObject(ctx context.Context, siaAppAccountID uint, objectID string) error
+	DeleteObjectAndReleaseSlabs(ctx context.Context, userID, siaAppAccountID uint, objectID string) error
 	FindOrphanedSlabs(ctx context.Context, siaAppAccountID uint) ([]string, error)
 	PruneSlabs(ctx context.Context, siaAppAccountID uint) error
 	PruneSlabsBefore(ctx context.Context, siaAppAccountID uint, before time.Time) error
