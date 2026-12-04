@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -539,7 +540,9 @@ func TestPreflight_MutatingRoutesAllowCors(t *testing.T) {
 				assert.Equal(t, http.StatusNoContent, rec.Code)
 				assert.Equal(t, "https://app.example.com", rec.Header().Get("Access-Control-Allow-Origin"))
 				assert.Contains(t, rec.Header().Get("Access-Control-Allow-Methods"), tc.method)
-				assert.Contains(t, rec.Header().Get("Access-Control-Allow-Headers"), "content-type")
+				// Header names are case-insensitive and a configured allow-list
+				// echoes its own casing, not the requested one.
+				assert.Contains(t, strings.ToLower(rec.Header().Get("Access-Control-Allow-Headers")), "content-type")
 			})
 		}
 	}, TestOptions)
