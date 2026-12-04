@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -502,6 +504,47 @@ func TestUnpinObject_KeepsUploadPinnedByOtherUser(t *testing.T) {
 		assert.Equal(t, http.StatusNoContent, resp.Code)
 		mockPinSvc.AssertExpectations(tb)
 		mockUploadSvc.AssertNotCalled(tb, "DeleteUpload", mock.Anything, mock.Anything)
+	}, TestOptions)
+}
+
+// TestPreflight_MutatingRoutesAllowCors: a browser must be able to preflight a
+// non-simple request before sending the signed one, otherwise the request fails
+// at the CORS check instead of reaching the API.
+func TestPreflight_MutatingRoutesAllowCors(t *testing.T) {
+	coreTesting.RunTestCase(t, func(tb coreTesting.TB, ctx coreTesting.TestContext) {
+		_ = newMockHelper(t, ctx)
+
+		sk := types.GeneratePrivateKey()
+		objKey := formatObjectID(newTestPinObjectRequest(t, sk))
+
+		cases := []struct {
+			path   string
+			method string
+		}{
+			{"/objects/" + objKey, http.MethodDelete},
+			{"/objects", http.MethodPost},
+			{"/slabs", http.MethodPost},
+			{"/slabs/prune", http.MethodPost},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+				req := ctx.NewAPIRequest(http.MethodOptions, tc.path, nil)
+				req.Header.Set("Origin", "https://app.example.com")
+				req.Header.Set("Access-Control-Request-Method", tc.method)
+				req.Header.Set("Access-Control-Request-Headers", "content-type")
+
+				rec := httptest.NewRecorder()
+				ctx.Router().ServeHTTP(rec, req)
+
+				assert.Equal(t, http.StatusNoContent, rec.Code)
+				assert.Equal(t, "https://app.example.com", rec.Header().Get("Access-Control-Allow-Origin"))
+				assert.Contains(t, rec.Header().Get("Access-Control-Allow-Methods"), tc.method)
+				// Header names are case-insensitive and a configured allow-list
+				// echoes its own casing, not the requested one.
+				assert.Contains(t, strings.ToLower(rec.Header().Get("Access-Control-Allow-Headers")), "content-type")
+			})
+		}
 	}, TestOptions)
 }
 

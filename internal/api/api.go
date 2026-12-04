@@ -536,6 +536,25 @@ func (a *API) jwtAuthMW() router.RouteOption {
 }
 
 func (a *API) Configure(r router.Router, accessSvc core.AccessService) error {
+	// Echo answers OPTIONS for a known path itself, without running that route's
+	// middlewares, so a browser preflight never sees the CORS headers and blocks
+	// every non-simple request (DELETE, or GET with auth headers). Register the
+	// preflight answer as a real route so the CORS middleware runs. Host routers
+	// are per-subdomain, so this stays scoped to this API.
+	preflight := router.NewRoute(http.MethodOptions, "/*", func(c echo.Context) error {
+		return c.NoContent(http.StatusNoContent)
+	},
+		router.WithCors(),
+		router.WithSwagger(
+			router.WithSummary("CORS preflight"),
+			router.WithDescription("Answers browser preflight requests for any route of this API."),
+			router.WithSuccessResponse(http.StatusNoContent, "Preflight accepted"),
+		),
+	)
+	if _, err := r.AddRoute(preflight.Method, preflight.Path, preflight.Handler, preflight.Swagger, preflight.Middlewares...); err != nil {
+		return fmt.Errorf("failed to register preflight route: %w", err)
+	}
+
 	siaMw := SiaSignedURLMiddleware(a.siaSvc, a.resolvePublicHost(), a.Logger().Logger)
 	siaOpts := []router.RouteOption{router.WithMiddlewares(siaMw), router.WithCors()}
 
