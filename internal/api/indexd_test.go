@@ -531,6 +531,7 @@ func TestPreflight_MutatingRoutesAllowCors(t *testing.T) {
 				req := ctx.NewAPIRequest(http.MethodOptions, tc.path, nil)
 				req.Header.Set("Origin", "https://app.example.com")
 				req.Header.Set("Access-Control-Request-Method", tc.method)
+				req.Header.Set("Access-Control-Request-Headers", "content-type")
 
 				rec := httptest.NewRecorder()
 				ctx.Router().ServeHTTP(rec, req)
@@ -538,6 +539,7 @@ func TestPreflight_MutatingRoutesAllowCors(t *testing.T) {
 				assert.Equal(t, http.StatusNoContent, rec.Code)
 				assert.Equal(t, "https://app.example.com", rec.Header().Get("Access-Control-Allow-Origin"))
 				assert.Contains(t, rec.Header().Get("Access-Control-Allow-Methods"), tc.method)
+				assert.Contains(t, rec.Header().Get("Access-Control-Allow-Headers"), "content-type")
 			})
 		}
 	}, TestOptions)
